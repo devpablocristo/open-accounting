@@ -14,20 +14,10 @@ import (
 	"github.com/google/uuid"
 )
 
-// Authorizer is implemented by the private JWT verifier. The verified
-// organization must match the path before a command reaches accounting.
-type Authorizer interface {
-	Authorize(context.Context, string, string, string) error
-}
-
-type Provisioner interface {
-	Provision(context.Context, string, string) error
-}
-
 type HTTPHandler struct {
 	bridge     *Bridge
-	authorizer Authorizer
-	provision  Provisioner
+	authorizer CredentialAuthorizer
+	metrics    *HTTPMetrics
 }
 
 type sourceRef struct {
@@ -41,23 +31,40 @@ type accountingEvent struct {
 	EventID        string     `json:"event_id"`
 	CommandID      string     `json:"command_id"`
 	OrganizationID string     `json:"organization_id"`
+	IdempotencyKey string     `json:"idempotency_key"`
+	RequestID      string     `json:"request_id"`
+	CorrelationID  string     `json:"correlation_id"`
+	ActorRef       string     `json:"actor_ref"`
+	WorkloadRef    string     `json:"workload_ref"`
+	TokenID        string     `json:"token_id"`
+	SourceVersion  int        `json:"source_version"`
+	SnapshotDigest string     `json:"snapshot_digest"`
 	Status         string     `json:"status"`
 	JournalEntryID string     `json:"journal_entry_id,omitempty"`
 	OpenItemIDs    []string   `json:"open_item_ids,omitempty"`
 	ApplicationID  string     `json:"application_id,omitempty"`
 	Source         *sourceRef `json:"source,omitempty"`
 	OccurredAt     time.Time  `json:"occurred_at"`
-	CorrelationID  string     `json:"correlation_id,omitempty"`
 }
 
-func NewHTTPHandler(bridge *Bridge, authorizer Authorizer, provisioner Provisioner) http.Handler {
-	h := &HTTPHandler{bridge: bridge, authorizer: authorizer, provision: provisioner}
+type commandMetadata struct {
+	IdempotencyKey string `json:"idempotency_key"`
+	CorrelationID  string `json:"correlation_id"`
+	SourceVersion  int    `json:"source_version"`
+	SnapshotDigest string `json:"snapshot_digest"`
+}
+
+func NewHTTPHandler(bridge *Bridge, authorizer CredentialAuthorizer) http.Handler {
+	h := &HTTPHandler{
+		bridge: bridge, authorizer: authorizer,
+		metrics: NewHTTPMetrics(),
+	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
 	})
 	mux.HandleFunc("GET /readyz", h.ready)
-	mux.HandleFunc("PUT /internal/v1/organizations/{organizationID}", h.provisionOrganization)
+	mux.Handle("GET /metrics", h.metrics)
 	mux.HandleFunc("POST /internal/v1/organizations/{organizationID}/posting-commands", h.postingCommand)
 	mux.HandleFunc("POST /internal/v1/organizations/{organizationID}/reversals", h.reversal)
 	mux.HandleFunc("POST /internal/v1/organizations/{organizationID}/open-item-applications", h.openItemApplication)
@@ -67,7 +74,7 @@ func NewHTTPHandler(bridge *Bridge, authorizer Authorizer, provisioner Provision
 	mux.HandleFunc("POST /internal/v1/organizations/{organizationID}/periods", h.createPeriod)
 	mux.HandleFunc("POST /internal/v1/organizations/{organizationID}/periods/{periodID}/transitions", h.transitionPeriod)
 	mux.HandleFunc("GET /internal/v1/organizations/{organizationID}/reports/{report}", h.report)
-	return mux
+	return instrumentHTTP(mux, h.metrics)
 }
 
 func (h *HTTPHandler) ready(w http.ResponseWriter, r *http.Request) {
@@ -78,84 +85,42 @@ func (h *HTTPHandler) ready(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]string{"status": "ready"})
 }
 
-func (h *HTTPHandler) provisionOrganization(w http.ResponseWriter, r *http.Request) {
-	organizationID, ok := h.authorize(w, r)
-	if !ok {
-		return
-	}
-	key, ok := requireIdempotencyKey(w, r)
-	if !ok {
-		return
-	}
-	var input struct {
-		OrganizationID string `json:"organization_id"`
-		DisplayName    string `json:"display_name"`
-	}
-	if err := decodeJSON(r, &input); err != nil || input.OrganizationID != organizationID || strings.TrimSpace(input.DisplayName) == "" {
-		writeError(w, http.StatusBadRequest, "VALIDATION_ERROR")
-		return
-	}
-	hash, err := payloadDigest(input)
-	if err != nil {
-		writeError(w, http.StatusBadRequest, "VALIDATION_ERROR")
-		return
-	}
-	var replay map[string]string
-	if h.bridge != nil {
-		found, replayErr := h.bridge.ReplayCommand(r.Context(), organizationID, "provision", key, hash, &replay)
-		if replayErr != nil {
-			writeBridgeError(w, replayErr)
-			return
-		}
-		if found {
-			writeJSON(w, http.StatusOK, replay)
-			return
-		}
-	}
-	if h.provision == nil {
-		writeError(w, http.StatusServiceUnavailable, "SERVICE_UNAVAILABLE")
-		return
-	}
-	if err := h.provision.Provision(r.Context(), organizationID, input.DisplayName); err != nil {
-		writeBridgeError(w, err)
-		return
-	}
-	result := map[string]string{"organization_id": organizationID, "status": "ready"}
-	if h.bridge != nil {
-		if err := h.bridge.RecordCommand(r.Context(), organizationID, "provision", key, hash, result); err != nil {
-			writeBridgeError(w, err)
-			return
-		}
-	}
-	writeJSON(w, http.StatusCreated, result)
-}
-
 func (h *HTTPHandler) postingCommand(w http.ResponseWriter, r *http.Request) {
 	organizationID, ok := h.authorize(w, r)
 	if !ok {
 		return
 	}
+	verifiedIdentity := requestIdentity(r)
 	key, ok := requireIdempotencyKey(w, r)
 	if !ok {
 		return
 	}
 	var input struct {
-		CommandID      string    `json:"command_id"`
-		OrganizationID string    `json:"organization_id"`
-		Source         sourceRef `json:"source"`
-		EffectiveAt    time.Time `json:"effective_at"`
-		Description    string    `json:"description"`
-		Lines          []struct {
-			AccountCode string `json:"account_code"`
-			Debit       string `json:"debit"`
-			Credit      string `json:"credit"`
-			Currency    string `json:"currency"`
-			Memo        string `json:"memo"`
-			OpenItem    bool   `json:"open_item"`
-			PartyRef    string `json:"party_ref"`
+		commandMetadata
+		CommandID              string     `json:"command_id"`
+		OrganizationID         string     `json:"organization_id"`
+		Source                 sourceRef  `json:"source"`
+		RelatedSource          *sourceRef `json:"related_source"`
+		OriginalJournalEntryID string     `json:"original_journal_entry_id"`
+		EffectiveAt            time.Time  `json:"effective_at"`
+		Description            string     `json:"description"`
+		ExchangeRate           string     `json:"exchange_rate"`
+		Lines                  []struct {
+			AccountCode      string `json:"account_code"`
+			Debit            string `json:"debit"`
+			Credit           string `json:"credit"`
+			Currency         string `json:"currency"`
+			FunctionalAmount string `json:"functional_amount"`
+			Memo             string `json:"memo"`
+			OpenItem         bool   `json:"open_item"`
+			PartyRef         string `json:"party_ref"`
 		} `json:"lines"`
 	}
-	if err := decodeJSON(r, &input); err != nil || input.OrganizationID != organizationID {
+	if err := decodeJSON(r, &input); err != nil ||
+		input.OrganizationID != organizationID ||
+		!validCommandMetadata(r, input.commandMetadata, key) ||
+		input.SourceVersion != input.Source.Version ||
+		input.SnapshotDigest != input.Source.Digest {
 		writeError(w, http.StatusBadRequest, "VALIDATION_ERROR")
 		return
 	}
@@ -171,6 +136,9 @@ func (h *HTTPHandler) postingCommand(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if found {
+		if !h.recordAudit(w, r, replay, "posting.replayed", "journal_entry", replay.JournalEntryID, "replayed") {
+			return
+		}
 		writeJSON(w, http.StatusOK, replay)
 		return
 	}
@@ -178,14 +146,24 @@ func (h *HTTPHandler) postingCommand(w http.ResponseWriter, r *http.Request) {
 	for _, line := range input.Lines {
 		lines = append(lines, MoneyLine{
 			AccountCode: line.AccountCode, Debit: line.Debit, Credit: line.Credit,
-			Currency: line.Currency, Description: line.Memo, OpenItem: line.OpenItem, PartyRef: line.PartyRef,
+			Currency: line.Currency, FunctionalAmount: line.FunctionalAmount,
+			Description: line.Memo, OpenItem: line.OpenItem, PartyRef: line.PartyRef,
 		})
 	}
-	correlationID := requestCorrelationID(r)
+	var relatedSource *SourceReference
+	if input.RelatedSource != nil {
+		relatedSource = &SourceReference{
+			Type: input.RelatedSource.Type, ID: input.RelatedSource.ID,
+			Version: input.RelatedSource.Version, Digest: input.RelatedSource.Digest,
+		}
+	}
 	result, err := h.bridge.Post(r.Context(), PostingCommand{
 		CommandID: input.CommandID, OrganizationID: input.OrganizationID, SourceType: input.Source.Type,
-		SourceID: input.Source.ID, SourceVersion: input.Source.Version, SnapshotDigest: input.Source.Digest,
-		EffectiveAt: input.EffectiveAt, Description: input.Description, CorrelationID: correlationID, Lines: lines,
+		IdempotencyKey: key, IdempotencyHash: hash,
+		SourceID: input.Source.ID, SourceVersion: input.SourceVersion, SnapshotDigest: input.SnapshotDigest,
+		RelatedSource: relatedSource, OriginalJournalEntryID: input.OriginalJournalEntryID,
+		EffectiveAt: input.EffectiveAt, Description: input.Description, ExchangeRate: input.ExchangeRate,
+		CorrelationID: verifiedIdentity.CorrelationID, Lines: lines,
 	})
 	if err != nil {
 		writeBridgeError(w, err)
@@ -193,11 +171,33 @@ func (h *HTTPHandler) postingCommand(w http.ResponseWriter, r *http.Request) {
 	}
 	event := accountingEvent{
 		EventID: uuid.NewString(), CommandID: input.CommandID, OrganizationID: organizationID,
+		IdempotencyKey: key, RequestID: verifiedIdentity.RequestID,
+		CorrelationID: verifiedIdentity.CorrelationID,
+		ActorRef:      verifiedIdentity.EffectiveActorRef(),
+		WorkloadRef:   verifiedIdentity.Subject, TokenID: verifiedIdentity.TokenID,
+		SourceVersion: input.SourceVersion, SnapshotDigest: input.SnapshotDigest,
 		Status: result.Status, JournalEntryID: result.JournalEntryID, OpenItemIDs: result.OpenItemIDs,
-		Source: &input.Source, OccurredAt: time.Now().UTC(), CorrelationID: correlationID,
+		Source: &input.Source, OccurredAt: time.Now().UTC(),
 	}
 	if err := h.bridge.RecordCommand(r.Context(), organizationID, "posting", key, hash, event); err != nil {
 		writeBridgeError(w, err)
+		return
+	}
+	// SaveCommand is first-writer-wins for an equal payload hash. Reload the
+	// stored representation so simultaneous retries receive the same event ID
+	// and timestamps, not merely the same journal entry.
+	// With the production boundary this reloads the first-writer result. A
+	// bridge without a boundary exists only in isolated unit tests and leaves
+	// event unchanged.
+	if _, err := h.bridge.ReplayCommand(r.Context(), organizationID, "posting", key, hash, &event); err != nil {
+		writeBridgeError(w, err)
+		return
+	}
+	outcome := "succeeded"
+	if result.Status == "duplicate" {
+		outcome = "replayed"
+	}
+	if !h.recordAudit(w, r, event, "posting.completed", "journal_entry", event.JournalEntryID, outcome) {
 		return
 	}
 	status := http.StatusCreated
@@ -212,17 +212,22 @@ func (h *HTTPHandler) reversal(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	verifiedIdentity := requestIdentity(r)
 	key, ok := requireIdempotencyKey(w, r)
 	if !ok {
 		return
 	}
 	var input struct {
+		commandMetadata
 		CommandID              string    `json:"command_id"`
+		OrganizationID         string    `json:"organization_id"`
 		OriginalJournalEntryID string    `json:"original_journal_entry_id"`
 		EffectiveAt            time.Time `json:"effective_at"`
 		Reason                 string    `json:"reason"`
 	}
-	if err := decodeJSON(r, &input); err != nil {
+	if err := decodeJSON(r, &input); err != nil ||
+		input.OrganizationID != organizationID ||
+		!validCommandMetadata(r, input.commandMetadata, key) {
 		writeError(w, http.StatusBadRequest, "VALIDATION_ERROR")
 		return
 	}
@@ -234,14 +239,18 @@ func (h *HTTPHandler) reversal(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if found {
+		if !h.recordAudit(w, r, replay, "reversal.replayed", "journal_entry", replay.JournalEntryID, "replayed") {
+			return
+		}
 		writeJSON(w, http.StatusOK, replay)
 		return
 	}
-	correlationID := requestCorrelationID(r)
 	result, err := h.bridge.Reverse(r.Context(), ReversalCommand{
 		CommandID: input.CommandID, OrganizationID: organizationID,
+		IdempotencyKey: key, IdempotencyHash: hash,
+		SourceVersion: input.SourceVersion, SnapshotDigest: input.SnapshotDigest,
 		OriginalJournalEntryID: input.OriginalJournalEntryID, EffectiveAt: input.EffectiveAt,
-		Reason: input.Reason, CorrelationID: correlationID,
+		Reason: input.Reason, CorrelationID: verifiedIdentity.CorrelationID,
 	})
 	if err != nil {
 		writeBridgeError(w, err)
@@ -249,11 +258,27 @@ func (h *HTTPHandler) reversal(w http.ResponseWriter, r *http.Request) {
 	}
 	event := accountingEvent{
 		EventID: uuid.NewString(), CommandID: input.CommandID, OrganizationID: organizationID,
+		IdempotencyKey: key, RequestID: verifiedIdentity.RequestID,
+		CorrelationID: verifiedIdentity.CorrelationID,
+		ActorRef:      verifiedIdentity.EffectiveActorRef(),
+		WorkloadRef:   verifiedIdentity.Subject, TokenID: verifiedIdentity.TokenID,
+		SourceVersion: input.SourceVersion, SnapshotDigest: input.SnapshotDigest,
 		Status: result.Status, JournalEntryID: result.JournalEntryID, OpenItemIDs: result.OpenItemIDs,
-		OccurredAt: time.Now().UTC(), CorrelationID: correlationID,
+		OccurredAt: time.Now().UTC(),
 	}
 	if err := h.bridge.RecordCommand(r.Context(), organizationID, "reversal", key, hash, event); err != nil {
 		writeBridgeError(w, err)
+		return
+	}
+	if _, err := h.bridge.ReplayCommand(r.Context(), organizationID, "reversal", key, hash, &event); err != nil {
+		writeBridgeError(w, err)
+		return
+	}
+	outcome := "succeeded"
+	if result.Status == "duplicate" {
+		outcome = "replayed"
+	}
+	if !h.recordAudit(w, r, event, "reversal.completed", "journal_entry", event.JournalEntryID, outcome) {
 		return
 	}
 	status := http.StatusCreated
@@ -268,12 +293,15 @@ func (h *HTTPHandler) openItemApplication(w http.ResponseWriter, r *http.Request
 	if !ok {
 		return
 	}
+	verifiedIdentity := requestIdentity(r)
 	key, ok := requireIdempotencyKey(w, r)
 	if !ok {
 		return
 	}
 	var input struct {
+		commandMetadata
 		CommandID        string `json:"command_id"`
+		OrganizationID   string `json:"organization_id"`
 		DebitOpenItemID  string `json:"debit_open_item_id"`
 		CreditOpenItemID string `json:"credit_open_item_id"`
 		Amount           struct {
@@ -282,7 +310,9 @@ func (h *HTTPHandler) openItemApplication(w http.ResponseWriter, r *http.Request
 		} `json:"amount"`
 		AppliedAt time.Time `json:"applied_at"`
 	}
-	if err := decodeJSON(r, &input); err != nil {
+	if err := decodeJSON(r, &input); err != nil ||
+		input.OrganizationID != organizationID ||
+		!validCommandMetadata(r, input.commandMetadata, key) {
 		writeError(w, http.StatusBadRequest, "VALIDATION_ERROR")
 		return
 	}
@@ -294,15 +324,19 @@ func (h *HTTPHandler) openItemApplication(w http.ResponseWriter, r *http.Request
 		return
 	}
 	if found {
+		if !h.recordAudit(w, r, replay, "open_item_application.replayed", "application", replay.ApplicationID, "replayed") {
+			return
+		}
 		writeJSON(w, http.StatusOK, replay)
 		return
 	}
-	correlationID := requestCorrelationID(r)
 	result, err := h.bridge.ApplyOpenItems(r.Context(), ApplicationCommand{
 		CommandID: input.CommandID, OrganizationID: organizationID,
+		IdempotencyKey: key, SourceVersion: input.SourceVersion,
+		SnapshotDigest:  input.SnapshotDigest,
 		DebitOpenItemID: input.DebitOpenItemID, CreditOpenItemID: input.CreditOpenItemID,
 		Amount: input.Amount.Amount, Currency: input.Amount.Currency, AppliedAt: input.AppliedAt,
-		CorrelationID: correlationID,
+		CorrelationID: verifiedIdentity.CorrelationID,
 	})
 	if err != nil {
 		writeBridgeError(w, err)
@@ -310,10 +344,18 @@ func (h *HTTPHandler) openItemApplication(w http.ResponseWriter, r *http.Request
 	}
 	event := accountingEvent{
 		EventID: uuid.NewString(), CommandID: input.CommandID, OrganizationID: organizationID,
-		Status: "applied", ApplicationID: result.ID, OccurredAt: time.Now().UTC(), CorrelationID: correlationID,
+		IdempotencyKey: key, RequestID: verifiedIdentity.RequestID,
+		CorrelationID: verifiedIdentity.CorrelationID,
+		ActorRef:      verifiedIdentity.EffectiveActorRef(),
+		WorkloadRef:   verifiedIdentity.Subject, TokenID: verifiedIdentity.TokenID,
+		SourceVersion: input.SourceVersion, SnapshotDigest: input.SnapshotDigest,
+		Status: "applied", ApplicationID: result.ID, OccurredAt: time.Now().UTC(),
 	}
 	if err := h.bridge.RecordCommand(r.Context(), organizationID, "open_item_application", key, hash, event); err != nil {
 		writeBridgeError(w, err)
+		return
+	}
+	if !h.recordAudit(w, r, event, "open_item_application.completed", "application", event.ApplicationID, "succeeded") {
 		return
 	}
 	writeJSON(w, http.StatusCreated, event)
@@ -324,17 +366,22 @@ func (h *HTTPHandler) openItemApplicationReversal(w http.ResponseWriter, r *http
 	if !ok {
 		return
 	}
+	verifiedIdentity := requestIdentity(r)
 	key, ok := requireIdempotencyKey(w, r)
 	if !ok {
 		return
 	}
 	var input struct {
-		CommandID     string    `json:"command_id"`
-		ApplicationID string    `json:"application_id"`
-		ReversedAt    time.Time `json:"reversed_at"`
-		Reason        string    `json:"reason"`
+		commandMetadata
+		CommandID      string    `json:"command_id"`
+		OrganizationID string    `json:"organization_id"`
+		ApplicationID  string    `json:"application_id"`
+		ReversedAt     time.Time `json:"reversed_at"`
+		Reason         string    `json:"reason"`
 	}
-	if err := decodeJSON(r, &input); err != nil {
+	if err := decodeJSON(r, &input); err != nil ||
+		input.OrganizationID != organizationID ||
+		!validCommandMetadata(r, input.commandMetadata, key) {
 		writeError(w, http.StatusBadRequest, "VALIDATION_ERROR")
 		return
 	}
@@ -346,13 +393,18 @@ func (h *HTTPHandler) openItemApplicationReversal(w http.ResponseWriter, r *http
 		return
 	}
 	if found {
+		if !h.recordAudit(w, r, replay, "open_item_application_reversal.replayed", "application", replay.ApplicationID, "replayed") {
+			return
+		}
 		writeJSON(w, http.StatusOK, replay)
 		return
 	}
-	correlationID := requestCorrelationID(r)
 	result, err := h.bridge.ReverseOpenItemApplication(r.Context(), ApplicationReversalCommand{
 		CommandID: input.CommandID, OrganizationID: organizationID, ApplicationID: input.ApplicationID,
-		ReversedAt: input.ReversedAt, Reason: input.Reason, CorrelationID: correlationID,
+		IdempotencyKey: key, SourceVersion: input.SourceVersion,
+		SnapshotDigest: input.SnapshotDigest,
+		ReversedAt:     input.ReversedAt, Reason: input.Reason,
+		CorrelationID: verifiedIdentity.CorrelationID,
 	})
 	if err != nil {
 		writeBridgeError(w, err)
@@ -360,10 +412,18 @@ func (h *HTTPHandler) openItemApplicationReversal(w http.ResponseWriter, r *http
 	}
 	event := accountingEvent{
 		EventID: uuid.NewString(), CommandID: input.CommandID, OrganizationID: organizationID,
-		Status: "reversed", ApplicationID: result.ID, OccurredAt: time.Now().UTC(), CorrelationID: correlationID,
+		IdempotencyKey: key, RequestID: verifiedIdentity.RequestID,
+		CorrelationID: verifiedIdentity.CorrelationID,
+		ActorRef:      verifiedIdentity.EffectiveActorRef(),
+		WorkloadRef:   verifiedIdentity.Subject, TokenID: verifiedIdentity.TokenID,
+		SourceVersion: input.SourceVersion, SnapshotDigest: input.SnapshotDigest,
+		Status: "reversed", ApplicationID: result.ID, OccurredAt: time.Now().UTC(),
 	}
 	if err := h.bridge.RecordCommand(r.Context(), organizationID, "open_item_application_reversal", key, hash, event); err != nil {
 		writeBridgeError(w, err)
+		return
+	}
+	if !h.recordAudit(w, r, event, "open_item_application_reversal.completed", "application", event.ApplicationID, "succeeded") {
 		return
 	}
 	writeJSON(w, http.StatusCreated, event)
@@ -499,19 +559,74 @@ func (h *HTTPHandler) report(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, result)
 }
 
+func (h *HTTPHandler) recordAudit(
+	w http.ResponseWriter,
+	r *http.Request,
+	event accountingEvent,
+	action string,
+	resourceType string,
+	resourceID string,
+	outcome string,
+) bool {
+	if h.bridge == nil {
+		writeError(w, http.StatusServiceUnavailable, "SERVICE_UNAVAILABLE")
+		return false
+	}
+	verifiedIdentity := requestIdentity(r)
+	if err := h.bridge.RecordAudit(r.Context(), AuditRecord{
+		ID: uuid.NewString(), OrganizationID: event.OrganizationID,
+		Action: action, CommandID: event.CommandID,
+		ResourceType: resourceType, ResourceID: resourceID,
+		ActorRef:    verifiedIdentity.EffectiveActorRef(),
+		WorkloadRef: verifiedIdentity.Subject, RequestID: verifiedIdentity.RequestID,
+		CorrelationID: verifiedIdentity.CorrelationID, TokenID: verifiedIdentity.TokenID,
+		Outcome: outcome, CreatedAt: time.Now().UTC(),
+	}); err != nil {
+		writeBridgeError(w, err)
+		return false
+	}
+	return true
+}
+
 func (h *HTTPHandler) authorize(w http.ResponseWriter, r *http.Request) (string, bool) {
-	correlationID := requestCorrelationID(r)
-	w.Header().Set("X-Correlation-ID", correlationID)
 	if h.authorizer == nil {
 		writeError(w, http.StatusServiceUnavailable, "SERVICE_UNAVAILABLE")
 		return "", false
 	}
 	organizationID := r.PathValue("organizationID")
-	if err := h.authorizer.Authorize(r.Context(), r.Header.Get("Authorization"), "accounting", organizationID); err != nil {
+	authorization := r.Header.Get("Authorization")
+	identity, err := h.authorizer.AuthorizeCredential(
+		r.Context(), authorization, "accounting", organizationID,
+	)
+	if err != nil ||
+		identity.OrganizationID != organizationID ||
+		strings.TrimSpace(identity.Subject) == "" ||
+		strings.TrimSpace(identity.RequestID) == "" ||
+		strings.TrimSpace(identity.CorrelationID) == "" ||
+		strings.TrimSpace(identity.TokenID) == "" {
 		writeError(w, http.StatusUnauthorized, "UNAUTHORIZED_SERVICE")
 		return "", false
 	}
+	correlationID := strings.TrimSpace(r.Header.Get("X-Correlation-ID"))
+	if correlationID == "" || correlationID != identity.CorrelationID {
+		writeError(w, http.StatusUnauthorized, "UNAUTHORIZED_SERVICE")
+		return "", false
+	}
+	if requestID := strings.TrimSpace(r.Header.Get("X-Request-ID")); requestID != "" &&
+		requestID != identity.RequestID {
+		writeError(w, http.StatusUnauthorized, "UNAUTHORIZED_SERVICE")
+		return "", false
+	}
+	w.Header().Set("X-Correlation-ID", identity.CorrelationID)
+	*r = *r.WithContext(context.WithValue(r.Context(), identityContextKey{}, identity))
 	return organizationID, true
+}
+
+type identityContextKey struct{}
+
+func requestIdentity(r *http.Request) InternalIdentity {
+	identity, _ := r.Context().Value(identityContextKey{}).(InternalIdentity)
+	return identity
 }
 
 func requireIdempotencyKey(w http.ResponseWriter, r *http.Request) (string, bool) {
@@ -521,6 +636,16 @@ func requireIdempotencyKey(w http.ResponseWriter, r *http.Request) (string, bool
 		return "", false
 	}
 	return key, true
+}
+
+func validCommandMetadata(r *http.Request, metadata commandMetadata, headerKey string) bool {
+	correlationID := strings.TrimSpace(metadata.CorrelationID)
+	headerCorrelationID := strings.TrimSpace(r.Header.Get("X-Correlation-ID"))
+	return strings.TrimSpace(metadata.IdempotencyKey) == headerKey &&
+		correlationID != "" &&
+		headerCorrelationID == correlationID &&
+		metadata.SourceVersion > 0 &&
+		validPostingDigest(metadata.SnapshotDigest, true)
 }
 
 func payloadDigest(value any) (string, error) {
@@ -538,16 +663,6 @@ func decodeJSON(r *http.Request, target any) error {
 	return decoder.Decode(target)
 }
 
-func requestCorrelationID(r *http.Request) string {
-	if value := strings.TrimSpace(r.Header.Get("X-Correlation-ID")); value != "" {
-		return value
-	}
-	if value := strings.TrimSpace(r.Header.Get("X-Request-ID")); value != "" {
-		return value
-	}
-	return uuid.NewString()
-}
-
 func writeBridgeError(w http.ResponseWriter, err error) {
 	switch {
 	case errors.Is(err, ErrOrganizationNotProvisioned):
@@ -556,6 +671,8 @@ func writeBridgeError(w http.ResponseWriter, err error) {
 		writeError(w, http.StatusUnprocessableEntity, "PERIOD_LOCKED")
 	case errors.Is(err, ErrAccountInactive):
 		writeError(w, http.StatusUnprocessableEntity, "ACCOUNT_INACTIVE")
+	case errors.Is(err, ErrUnbalancedPosting):
+		writeError(w, http.StatusUnprocessableEntity, "UNBALANCED_POSTING")
 	case errors.Is(err, ErrIdempotencyKeyReused):
 		writeError(w, http.StatusConflict, "IDEMPOTENCY_KEY_REUSED")
 	case errors.Is(err, ErrPeriodOverlap):

@@ -1,6 +1,7 @@
-// Package pymesaccounting is the private, headless boundary used by Pymes v3.
-// It deliberately imports only Open Accounting's journal/account primitives;
-// UI, public auth and commercial-document modules are not part of this path.
+// Package pymesaccounting is the private, headless application boundary used
+// by Pymes v3. It depends only on inward core and identity contracts; legacy
+// UI, public auth, commercial modules and ORM repositories are not on this
+// runtime path.
 package pymesaccounting
 
 import (
@@ -11,125 +12,56 @@ import (
 	"strings"
 	"time"
 
-	"github.com/HMB-research/open-accounting/internal/accounting"
-	"github.com/google/uuid"
+	"github.com/HMB-research/open-accounting/internal/pymesaccounting/core"
 	"github.com/shopspring/decimal"
 )
 
 var (
-	ErrOrganizationNotProvisioned = errors.New("ORG_NOT_PROVISIONED")
-	ErrAccountInactive            = errors.New("ACCOUNT_INACTIVE")
-	ErrIdempotencyKeyReused       = errors.New("IDEMPOTENCY_KEY_REUSED")
-	ErrPeriodLocked               = errors.New("PERIOD_LOCKED")
+	ErrOrganizationNotProvisioned = core.ErrOrganizationNotProvisioned
+	ErrAccountInactive            = core.ErrAccountInactive
+	ErrIdempotencyKeyReused       = core.ErrIdempotencyKeyReused
+	ErrPeriodLocked               = core.ErrPeriodLocked
+	ErrUnbalancedPosting          = core.ErrUnbalancedPosting
 )
 
-const sourceType = "PYMES_V3"
-const reversalSourceType = "PYMES_V3_REVERSAL"
+const PostingJournalSourceType = core.PostingJournalSourceType
+const ReversalJournalSourceType = core.ReversalJournalSourceType
 
-type Tenant struct {
-	SchemaName string
-	TenantID   string
-	ActorID    string
-}
+type Tenant = core.Tenant
 
-// TenantResolver must use an explicit provisioned-organization mapping. It is
-// intentionally unable to derive a schema from an organization ID.
-type TenantResolver interface {
-	Resolve(context.Context, string) (Tenant, error)
-}
+type TenantResolver = core.TenantResolver
+type BoundaryRepository = core.BoundaryRepository
+type AtomicPostingRepository = core.AtomicPostingRepository
+type AtomicReversalRepository = core.AtomicReversalRepository
 
-type PeriodGuard interface {
-	AllowPosting(context.Context, Tenant, time.Time) error
-}
+type AuditRecord = core.AuditRecord
+type AuditRecorder = core.AuditRecorder
+type LedgerReader = core.LedgerReader
 
-// BoundaryRepository is the outbound persistence port for Pymes-specific
-// periods, command receipts and open items.
-type BoundaryRepository interface {
-	Ping(context.Context) error
-	AllowPosting(context.Context, Tenant, time.Time) error
-	LoadCommand(context.Context, string, string, string) (string, json.RawMessage, bool, error)
-	SaveCommand(context.Context, string, string, string, string, any) error
-	ListPeriods(context.Context, Tenant) ([]Period, error)
-	CreatePeriod(context.Context, Tenant, time.Time, time.Time) (Period, error)
-	TransitionPeriod(context.Context, Tenant, string, string) (Period, error)
-	CreateOpenItems(context.Context, Tenant, []OpenItem) error
-	ApplyOpenItems(context.Context, Tenant, string, string, string, decimal.Decimal, string, time.Time) (OpenItemApplication, error)
-	ReverseOpenItemApplication(context.Context, Tenant, string, string, time.Time) (OpenItemApplication, error)
-	ReverseJournalOpenItems(context.Context, Tenant, string, string, string, time.Time) ([]string, error)
-	Aging(context.Context, Tenant, string, time.Time) (map[string]any, error)
-}
+type MoneyLine = core.MoneyLine
+type SourceReference = core.SourceReference
+type PostingCommand = core.PostingCommand
+type PostingResult = core.PostingResult
+type ReversalCommand = core.ReversalCommand
+type ApplicationCommand = core.ApplicationCommand
+type ApplicationReversalCommand = core.ApplicationReversalCommand
+type Account = core.Account
+type AccountType = core.AccountType
+type JournalEntry = core.JournalEntry
+type JournalEntryLine = core.JournalEntryLine
+type JournalEntryStatus = core.JournalEntryStatus
+type AccountBalance = core.AccountBalance
 
-type Ledger interface {
-	ListAccounts(context.Context, string, string, bool) ([]accounting.Account, error)
-	GetJournalEntryBySource(context.Context, string, string, string, string) (*accounting.JournalEntry, error)
-	CreateJournalEntry(context.Context, string, *accounting.JournalEntry) error
-	UpdateJournalEntryStatus(context.Context, string, string, string, accounting.JournalEntryStatus, string, ...string) error
-	VoidJournalEntry(context.Context, string, string, string, string, string, *accounting.JournalEntry) error
-}
-
-type reportingLedger interface {
-	GetJournalEntryByID(context.Context, string, string, string) (*accounting.JournalEntry, error)
-	ListJournalEntries(context.Context, string, string, int) ([]accounting.JournalEntry, error)
-	GetTrialBalance(context.Context, string, string, time.Time) ([]accounting.AccountBalance, error)
-}
-
-type MoneyLine struct {
-	AccountCode string
-	Debit       string
-	Credit      string
-	Currency    string
-	Description string
-	OpenItem    bool
-	PartyRef    string
-}
-
-type PostingCommand struct {
-	CommandID      string
-	OrganizationID string
-	SourceType     string
-	SourceID       string
-	SourceVersion  int
-	SnapshotDigest string
-	EffectiveAt    time.Time
-	Description    string
-	CorrelationID  string
-	Lines          []MoneyLine
-}
-
-type PostingResult struct {
-	JournalEntryID string
-	Status         string // posted or duplicate
-	OpenItemIDs    []string
-}
-
-type ReversalCommand struct {
-	CommandID              string
-	OrganizationID         string
-	OriginalJournalEntryID string
-	EffectiveAt            time.Time
-	Reason                 string
-	CorrelationID          string
-}
-
-type ApplicationCommand struct {
-	CommandID        string
-	OrganizationID   string
-	DebitOpenItemID  string
-	CreditOpenItemID string
-	Amount           string
-	Currency         string
-	AppliedAt        time.Time
-	CorrelationID    string
-}
-
-type ApplicationReversalCommand struct {
-	CommandID      string
-	OrganizationID string
-	ApplicationID  string
-	ReversedAt     time.Time
-	Reason         string
-	CorrelationID  string
-}
+const (
+	AccountTypeAsset     = core.AccountTypeAsset
+	AccountTypeLiability = core.AccountTypeLiability
+	AccountTypeEquity    = core.AccountTypeEquity
+	AccountTypeRevenue   = core.AccountTypeRevenue
+	AccountTypeExpense   = core.AccountTypeExpense
+	StatusDraft          = core.StatusDraft
+	StatusPosted         = core.StatusPosted
+	StatusVoided         = core.StatusVoided
+)
 
 type AccountView struct {
 	Code       string `json:"code"`
@@ -140,128 +72,48 @@ type AccountView struct {
 
 type Bridge struct {
 	resolver TenantResolver
-	ledger   Ledger
-	periods  PeriodGuard
+	ledger   LedgerReader
 	boundary BoundaryRepository
 	now      func() time.Time
 }
 
-func NewBridge(resolver TenantResolver, ledger Ledger, periods PeriodGuard, boundary ...BoundaryRepository) *Bridge {
-	bridge := &Bridge{resolver: resolver, ledger: ledger, periods: periods, now: time.Now}
-	if len(boundary) > 0 {
-		bridge.boundary = boundary[0]
+func NewBridge(
+	resolver TenantResolver,
+	ledger LedgerReader,
+	boundary BoundaryRepository,
+) *Bridge {
+	return &Bridge{
+		resolver: resolver,
+		ledger:   ledger,
+		boundary: boundary,
+		now:      time.Now,
 	}
-	return bridge
 }
 
 func (b *Bridge) Post(ctx context.Context, command PostingCommand) (PostingResult, error) {
-	if err := validateCommand(command); err != nil {
+	if _, err := NormalizePostingCommand(command); err != nil {
 		return PostingResult{}, err
 	}
-	tenant, err := b.resolver.Resolve(ctx, command.OrganizationID)
-	if err != nil {
-		return PostingResult{}, fmt.Errorf("%w: %v", ErrOrganizationNotProvisioned, err)
-	}
-	if b.periods != nil {
-		if err := b.periods.AllowPosting(ctx, tenant, command.EffectiveAt); err != nil {
-			return PostingResult{}, fmt.Errorf("%w: %v", ErrPeriodLocked, err)
-		}
-	}
-	if b.boundary != nil {
-		if err := b.boundary.AllowPosting(ctx, tenant, command.EffectiveAt); err != nil {
-			return PostingResult{}, fmt.Errorf("%w: %v", ErrPeriodLocked, err)
-		}
-	}
-
-	sourceID := sourceUUID(command.SourceID, command.SourceVersion)
-	existing, err := b.ledger.GetJournalEntryBySource(ctx, tenant.SchemaName, tenant.TenantID, sourceType, sourceID)
-	if err == nil && existing != nil {
-		if existing.Reference != command.SnapshotDigest {
-			return PostingResult{}, ErrIdempotencyKeyReused
-		}
-		return PostingResult{JournalEntryID: existing.ID, Status: "duplicate", OpenItemIDs: openItemIDs(existing.ID, command.Lines)}, nil
-	}
-
-	accounts, err := b.ledger.ListAccounts(ctx, tenant.SchemaName, tenant.TenantID, true)
+	tenant, err := b.resolve(ctx, command.OrganizationID)
 	if err != nil {
 		return PostingResult{}, err
 	}
-	byCode := make(map[string]accounting.Account, len(accounts))
-	for _, account := range accounts {
-		byCode[account.Code] = account
+	atomic, ok := b.boundary.(AtomicPostingRepository)
+	if !ok {
+		return PostingResult{}, errors.New(
+			"accounting atomic posting adapter not configured",
+		)
 	}
-	entry := &accounting.JournalEntry{
-		ID:          uuid.NewString(),
-		TenantID:    tenant.TenantID,
-		EntryDate:   command.EffectiveAt.UTC(),
-		Description: command.Description,
-		Reference:   command.SnapshotDigest,
-		SourceType:  sourceType,
-		SourceID:    stringPointer(sourceID),
-		Status:      accounting.StatusDraft,
-		CreatedAt:   b.now().UTC(),
-		CreatedBy:   tenant.ActorID,
-	}
-	for index, line := range command.Lines {
-		account, found := byCode[line.AccountCode]
-		if !found || !account.IsActive {
-			return PostingResult{}, fmt.Errorf("%w: %s", ErrAccountInactive, line.AccountCode)
-		}
-		debit, err := decimal.NewFromString(line.Debit)
-		if err != nil {
-			return PostingResult{}, fmt.Errorf("invalid debit at line %d: %w", index+1, err)
-		}
-		credit, err := decimal.NewFromString(line.Credit)
-		if err != nil {
-			return PostingResult{}, fmt.Errorf("invalid credit at line %d: %w", index+1, err)
-		}
-		entry.Lines = append(entry.Lines, accounting.JournalEntryLine{ID: uuid.NewString(), JournalEntryID: entry.ID, AccountID: account.ID, Description: line.Description, DebitAmount: debit, CreditAmount: credit, Currency: line.Currency, ExchangeRate: decimal.NewFromInt(1), BaseDebit: debit, BaseCredit: credit})
-	}
-	if err := entry.Validate(); err != nil {
-		return PostingResult{}, fmt.Errorf("UNBALANCED_POSTING: %w", err)
-	}
-	if err := b.ledger.CreateJournalEntry(ctx, tenant.SchemaName, entry); err != nil {
-		return PostingResult{}, err
-	}
-	if err := b.ledger.UpdateJournalEntryStatus(ctx, tenant.SchemaName, tenant.TenantID, entry.ID, accounting.StatusPosted, tenant.ActorID, "Pymes v3 posting"); err != nil {
-		return PostingResult{}, err
-	}
-	result := PostingResult{JournalEntryID: entry.ID, Status: "posted", OpenItemIDs: openItemIDs(entry.ID, command.Lines)}
-	if b.boundary != nil {
-		items := make([]OpenItem, 0, len(result.OpenItemIDs))
-		for index, line := range command.Lines {
-			if !line.OpenItem {
-				continue
-			}
-			debit, debitErr := decimal.NewFromString(line.Debit)
-			credit, creditErr := decimal.NewFromString(line.Credit)
-			if debitErr != nil || creditErr != nil {
-				return PostingResult{}, errors.New("VALIDATION_ERROR")
-			}
-			kind, amount := "debit", debit
-			if credit.GreaterThan(decimal.Zero) {
-				kind, amount = "credit", credit
-			}
-			if amount.LessThanOrEqual(decimal.Zero) {
-				return PostingResult{}, errors.New("VALIDATION_ERROR")
-			}
-			items = append(items, OpenItem{
-				ID: deterministicOpenItemID(entry.ID, index), PartyRef: line.PartyRef, Kind: kind,
-				OriginalAmount: amount, RemainingAmount: amount, Currency: line.Currency,
-				JournalEntryID: entry.ID, SourceDocumentID: command.SourceID, CreatedAt: b.now().UTC(),
-			})
-		}
-		if err := b.boundary.CreateOpenItems(ctx, tenant, items); err != nil {
-			return PostingResult{}, err
-		}
-	}
-	return result, nil
+	return atomic.PostAtomic(ctx, tenant, command)
 }
 
 func (b *Bridge) ListAccounts(ctx context.Context, organizationID string) ([]AccountView, error) {
 	tenant, err := b.resolve(ctx, organizationID)
 	if err != nil {
 		return nil, err
+	}
+	if b.ledger == nil {
+		return nil, errors.New("accounting ledger reader not configured")
 	}
 	accounts, err := b.ledger.ListAccounts(ctx, tenant.SchemaName, tenant.TenantID, true)
 	if err != nil {
@@ -313,6 +165,9 @@ func (b *Bridge) TransitionPeriod(ctx context.Context, organizationID, periodID,
 
 func (b *Bridge) Reverse(ctx context.Context, command ReversalCommand) (PostingResult, error) {
 	if strings.TrimSpace(command.CommandID) == "" || strings.TrimSpace(command.OrganizationID) == "" ||
+		strings.TrimSpace(command.IdempotencyKey) == "" || len(command.IdempotencyHash) != 64 ||
+		command.SourceVersion < 1 || !validPostingDigest(command.SnapshotDigest, true) ||
+		strings.TrimSpace(command.CorrelationID) == "" ||
 		strings.TrimSpace(command.OriginalJournalEntryID) == "" || command.EffectiveAt.IsZero() ||
 		strings.TrimSpace(command.Reason) == "" {
 		return PostingResult{}, errors.New("VALIDATION_ERROR")
@@ -321,62 +176,26 @@ func (b *Bridge) Reverse(ctx context.Context, command ReversalCommand) (PostingR
 	if err != nil {
 		return PostingResult{}, err
 	}
-	if err := b.allowPosting(ctx, tenant, command.EffectiveAt); err != nil {
-		return PostingResult{}, err
-	}
-	ledger, ok := b.ledger.(reportingLedger)
+	atomic, ok := b.boundary.(AtomicReversalRepository)
 	if !ok {
-		return PostingResult{}, errors.New("accounting reporting adapter not configured")
+		return PostingResult{}, errors.New(
+			"accounting atomic reversal adapter not configured",
+		)
 	}
-	existing, err := b.ledger.GetJournalEntryBySource(ctx, tenant.SchemaName, tenant.TenantID, reversalSourceType, command.OriginalJournalEntryID)
-	if err == nil && existing != nil {
-		var openItemIDs []string
-		if b.boundary != nil {
-			openItemIDs, err = b.boundary.ReverseJournalOpenItems(ctx, tenant, command.CommandID, command.OriginalJournalEntryID, existing.ID, command.EffectiveAt)
-			if err != nil {
-				return PostingResult{}, err
-			}
-		}
-		return PostingResult{JournalEntryID: existing.ID, Status: "duplicate", OpenItemIDs: openItemIDs}, nil
-	}
-	original, err := ledger.GetJournalEntryByID(ctx, tenant.SchemaName, tenant.TenantID, command.OriginalJournalEntryID)
-	if err != nil {
-		return PostingResult{}, err
-	}
-	if original.Status != accounting.StatusPosted {
-		return PostingResult{}, errors.New("VALIDATION_ERROR")
-	}
-	now := b.now().UTC()
-	sourceID := original.ID
-	reversal := &accounting.JournalEntry{
-		ID: uuid.NewString(), TenantID: tenant.TenantID, EntryDate: command.EffectiveAt.UTC(),
-		Description: "Reversal: " + command.Reason, Reference: original.ID,
-		SourceType: reversalSourceType, SourceID: &sourceID, Status: accounting.StatusPosted,
-		PostedAt: &now, PostedBy: &tenant.ActorID, CreatedAt: now, CreatedBy: tenant.ActorID,
-	}
-	for _, line := range original.Lines {
-		reversal.Lines = append(reversal.Lines, accounting.JournalEntryLine{
-			ID: uuid.NewString(), JournalEntryID: reversal.ID, AccountID: line.AccountID,
-			Description: "Reversal", DebitAmount: line.CreditAmount, CreditAmount: line.DebitAmount,
-			Currency: line.Currency, ExchangeRate: line.ExchangeRate, BaseDebit: line.BaseCredit, BaseCredit: line.BaseDebit,
-		})
-	}
-	if err := b.ledger.VoidJournalEntry(ctx, tenant.SchemaName, tenant.TenantID, original.ID, tenant.ActorID, command.Reason, reversal); err != nil {
-		return PostingResult{}, err
-	}
-	var openItemIDs []string
-	if b.boundary != nil {
-		openItemIDs, err = b.boundary.ReverseJournalOpenItems(ctx, tenant, command.CommandID, original.ID, reversal.ID, command.EffectiveAt)
-		if err != nil {
-			return PostingResult{}, err
-		}
-	}
-	return PostingResult{JournalEntryID: reversal.ID, Status: "reversed", OpenItemIDs: openItemIDs}, nil
+	return atomic.ReverseAtomic(ctx, tenant, command)
 }
 
 func (b *Bridge) ApplyOpenItems(ctx context.Context, command ApplicationCommand) (OpenItemApplication, error) {
 	if b.boundary == nil {
 		return OpenItemApplication{}, errors.New("accounting boundary not configured")
+	}
+	if strings.TrimSpace(command.CommandID) == "" ||
+		strings.TrimSpace(command.OrganizationID) == "" ||
+		strings.TrimSpace(command.IdempotencyKey) == "" ||
+		command.SourceVersion < 1 ||
+		!validPostingDigest(command.SnapshotDigest, true) ||
+		strings.TrimSpace(command.CorrelationID) == "" {
+		return OpenItemApplication{}, errors.New("VALIDATION_ERROR")
 	}
 	tenant, err := b.resolve(ctx, command.OrganizationID)
 	if err != nil {
@@ -395,6 +214,8 @@ func (b *Bridge) ReverseOpenItemApplication(ctx context.Context, command Applica
 		return OpenItemApplication{}, errors.New("accounting boundary not configured")
 	}
 	if strings.TrimSpace(command.CommandID) == "" || strings.TrimSpace(command.OrganizationID) == "" ||
+		strings.TrimSpace(command.IdempotencyKey) == "" || command.SourceVersion < 1 ||
+		!validPostingDigest(command.SnapshotDigest, true) || strings.TrimSpace(command.CorrelationID) == "" ||
 		strings.TrimSpace(command.ApplicationID) == "" || command.ReversedAt.IsZero() || strings.TrimSpace(command.Reason) == "" {
 		return OpenItemApplication{}, errors.New("VALIDATION_ERROR")
 	}
@@ -410,13 +231,17 @@ func (b *Bridge) Report(ctx context.Context, organizationID, report string, asOf
 	if err != nil {
 		return nil, err
 	}
-	ledger, ok := b.ledger.(reportingLedger)
-	if !ok {
+	if b.ledger == nil {
 		return nil, errors.New("accounting reporting adapter not configured")
 	}
 	switch report {
 	case "trial_balance":
-		balances, err := ledger.GetTrialBalance(ctx, tenant.SchemaName, tenant.TenantID, asOf)
+		balances, err := b.ledger.GetTrialBalance(
+			ctx,
+			tenant.SchemaName,
+			tenant.TenantID,
+			asOf,
+		)
 		if err != nil {
 			return nil, err
 		}
@@ -431,11 +256,16 @@ func (b *Bridge) Report(ctx context.Context, organizationID, report string, asOf
 			"is_balanced": totalDebits.Equal(totalCredits), "generated_at": b.now().UTC(),
 		}, nil
 	case "general_ledger":
-		entries, err := ledger.ListJournalEntries(ctx, tenant.SchemaName, tenant.TenantID, 1000)
+		entries, err := b.ledger.ListJournalEntries(
+			ctx,
+			tenant.SchemaName,
+			tenant.TenantID,
+			1000,
+		)
 		if err != nil {
 			return nil, err
 		}
-		filtered := make([]accounting.JournalEntry, 0, len(entries))
+		filtered := make([]core.JournalEntry, 0, len(entries))
 		endOfDay := dateOnly(asOf).Add(24*time.Hour - time.Nanosecond)
 		for _, entry := range entries {
 			if !entry.EntryDate.After(endOfDay) {
@@ -485,6 +315,14 @@ func (b *Bridge) RecordCommand(ctx context.Context, organizationID, operation, k
 	return b.boundary.SaveCommand(ctx, organizationID, operation, key, payloadHash, result)
 }
 
+func (b *Bridge) RecordAudit(ctx context.Context, record AuditRecord) error {
+	recorder, ok := b.boundary.(AuditRecorder)
+	if !ok {
+		return errors.New("accounting audit adapter not configured")
+	}
+	return recorder.RecordAudit(ctx, record)
+}
+
 func (b *Bridge) resolve(ctx context.Context, organizationID string) (Tenant, error) {
 	tenant, err := b.resolver.Resolve(ctx, organizationID)
 	if err != nil {
@@ -493,42 +331,22 @@ func (b *Bridge) resolve(ctx context.Context, organizationID string) (Tenant, er
 	return tenant, nil
 }
 
-func (b *Bridge) allowPosting(ctx context.Context, tenant Tenant, effectiveAt time.Time) error {
-	if b.periods != nil {
-		if err := b.periods.AllowPosting(ctx, tenant, effectiveAt); err != nil {
-			return fmt.Errorf("%w: %v", ErrPeriodLocked, err)
-		}
-	}
-	if b.boundary != nil {
-		if err := b.boundary.AllowPosting(ctx, tenant, effectiveAt); err != nil {
-			return fmt.Errorf("%w: %v", ErrPeriodLocked, err)
-		}
-	}
-	return nil
+// PostingSourceUUID is the stable journal source identity used by the Pymes
+// headless persistence adapter. SourceType is deliberately part of the name:
+// two bounded contexts may legitimately use the same external source ID.
+func PostingSourceUUID(sourceType, sourceID string, version int) string {
+	return core.PostingSourceUUID(sourceType, sourceID, version)
 }
 
-func validateCommand(command PostingCommand) error {
-	if strings.TrimSpace(command.CommandID) == "" || strings.TrimSpace(command.OrganizationID) == "" || strings.TrimSpace(command.SourceID) == "" || command.SourceVersion < 1 || len(command.SnapshotDigest) != 64 || command.EffectiveAt.IsZero() || strings.TrimSpace(command.Description) == "" || len(command.Lines) < 2 {
-		return errors.New("VALIDATION_ERROR")
-	}
-	return nil
+// LegacyPostingSourceUUID supports an in-place upgrade of journals created by
+// the first headless prototype, whose source identity omitted SourceType.
+func LegacyPostingSourceUUID(sourceID string, version int) string {
+	return core.LegacyPostingSourceUUID(sourceID, version)
 }
 
-func sourceUUID(sourceID string, version int) string {
-	return uuid.NewSHA1(uuid.NameSpaceURL, []byte(fmt.Sprintf("pymes-v3:%s:%d", sourceID, version))).String()
-}
-func stringPointer(value string) *string { return &value }
-
-func deterministicOpenItemID(journalEntryID string, lineIndex int) string {
-	return uuid.NewSHA1(uuid.NameSpaceURL, []byte(fmt.Sprintf("pymes-v3:open-item:%s:%d", journalEntryID, lineIndex))).String()
-}
-
-func openItemIDs(journalEntryID string, lines []MoneyLine) []string {
-	result := make([]string, 0)
-	for index, line := range lines {
-		if line.OpenItem {
-			result = append(result, deterministicOpenItemID(journalEntryID, index))
-		}
-	}
-	return result
+// PostingOpenItemID returns the stable identity of an open item emitted by a
+// posting line. Persistence adapters use it so retries can return canonical
+// identifiers without creating duplicate rows.
+func PostingOpenItemID(journalEntryID string, lineIndex int) string {
+	return core.PostingOpenItemID(journalEntryID, lineIndex)
 }

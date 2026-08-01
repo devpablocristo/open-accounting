@@ -10,7 +10,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/HMB-research/open-accounting/internal/accounting"
 	pymesaccountingdb "github.com/HMB-research/open-accounting/internal/database/pymesaccounting"
 	pymesaccounting "github.com/HMB-research/open-accounting/internal/pymesaccounting"
 	"github.com/google/uuid"
@@ -20,7 +19,10 @@ import (
 func TestHeadlessBoundaryPersistsTenantJournalPeriodsAndOpenItems(t *testing.T) {
 	databaseURL := os.Getenv("ACCOUNTING_DATABASE_TEST_URL")
 	if databaseURL == "" {
-		t.Fatal("ACCOUNTING_DATABASE_TEST_URL is required")
+		databaseURL = os.Getenv("DATABASE_URL")
+	}
+	if databaseURL == "" {
+		t.Fatal("ACCOUNTING_DATABASE_TEST_URL or DATABASE_URL is required")
 	}
 	ctx := context.Background()
 	pool, err := pgxpool.New(ctx, databaseURL)
@@ -31,35 +33,31 @@ func TestHeadlessBoundaryPersistsTenantJournalPeriodsAndOpenItems(t *testing.T) 
 	if err := pool.Ping(ctx); err != nil {
 		t.Fatal(err)
 	}
-	store := pymesaccountingdb.NewBoundaryStore(pool)
-	if err := store.EnsureGlobal(ctx); err != nil {
-		t.Fatal(err)
-	}
-	registry := pymesaccountingdb.NewTenantRegistry(pool, store)
 	organizationID := "org_integration_" + strings.ReplaceAll(uuid.NewString(), "-", "")
+	store := pymesaccountingdb.NewBoundaryStore(pool)
+	registry := pymesaccountingdb.NewTenantRegistry(pool)
 	if _, err := registry.Resolve(ctx, organizationID); err == nil {
 		t.Fatal("unprovisioned organization resolved")
 	}
-	if err := registry.Provision(ctx, organizationID, "Integration Organization"); err != nil {
-		t.Fatal(err)
-	}
-	if err := registry.Provision(ctx, organizationID, "Integration Organization"); err != nil {
-		t.Fatalf("idempotent provision: %v", err)
-	}
-	tenant, err := registry.Resolve(ctx, organizationID)
+	store, registry, tenant, _ := provisionHeadlessOrganization(
+		t, ctx, pool, organizationID, "Integration Organization",
+	)
+	resolvedTenant, err := registry.Resolve(ctx, organizationID)
 	if err != nil {
 		t.Fatal(err)
 	}
+	tenant = resolvedTenant
 	if tenant.TenantID == organizationID || !strings.HasPrefix(tenant.SchemaName, "tenant_pymes_") {
 		t.Fatalf("mapping=%+v", tenant)
 	}
 
-	ledger := accounting.NewRepository(pool)
-	bridge := pymesaccounting.NewBridge(registry, ledger, registry, store)
+	bridge := pymesaccounting.NewBridge(registry, store, store)
 	now := time.Now().UTC()
 	sale := pymesaccounting.PostingCommand{
 		CommandID: uuid.NewString(), OrganizationID: organizationID, SourceType: "sales_invoice",
-		SourceID: "sale-integration", SourceVersion: 1,
+		IdempotencyKey: "integration-sale-command", IdempotencyHash: strings.Repeat("1", 64),
+		CorrelationID: "correlation-integration-sale",
+		SourceID:      "sale-integration", SourceVersion: 1,
 		SnapshotDigest: strings.Repeat("a", 64), EffectiveAt: now, Description: "Integration sale",
 		Lines: []pymesaccounting.MoneyLine{
 			{AccountCode: "1200", Debit: "121.00", Credit: "0", Currency: "ARS", OpenItem: true, PartyRef: "party-customer"},
@@ -73,7 +71,11 @@ func TestHeadlessBoundaryPersistsTenantJournalPeriodsAndOpenItems(t *testing.T) 
 	if saleResult.Status != "posted" || len(saleResult.OpenItemIDs) != 1 {
 		t.Fatalf("sale=%+v", saleResult)
 	}
-	restarted := pymesaccounting.NewBridge(pymesaccountingdb.NewTenantRegistry(pool, store), accounting.NewRepository(pool), registry, store)
+	restarted := pymesaccounting.NewBridge(
+		pymesaccountingdb.NewTenantRegistry(pool),
+		store,
+		store,
+	)
 	duplicate, err := restarted.Post(ctx, sale)
 	if err != nil {
 		t.Fatal(err)
@@ -85,7 +87,9 @@ func TestHeadlessBoundaryPersistsTenantJournalPeriodsAndOpenItems(t *testing.T) 
 
 	payment := pymesaccounting.PostingCommand{
 		CommandID: uuid.NewString(), OrganizationID: organizationID, SourceType: "payment",
-		SourceID: "payment-integration", SourceVersion: 1,
+		IdempotencyKey: "integration-payment-command", IdempotencyHash: strings.Repeat("2", 64),
+		CorrelationID: "correlation-integration-payment",
+		SourceID:      "payment-integration", SourceVersion: 1,
 		SnapshotDigest: strings.Repeat("b", 64), EffectiveAt: now, Description: "Integration payment",
 		Lines: []pymesaccounting.MoneyLine{
 			{AccountCode: "1100", Debit: "50.00", Credit: "0", Currency: "ARS"},
@@ -98,6 +102,8 @@ func TestHeadlessBoundaryPersistsTenantJournalPeriodsAndOpenItems(t *testing.T) 
 	}
 	application, err := bridge.ApplyOpenItems(ctx, pymesaccounting.ApplicationCommand{
 		CommandID: uuid.NewString(), OrganizationID: organizationID,
+		IdempotencyKey: "integration-application-command", SourceVersion: 1,
+		SnapshotDigest: strings.Repeat("3", 64), CorrelationID: "correlation-integration-application",
 		DebitOpenItemID: saleResult.OpenItemIDs[0], CreditOpenItemID: paymentResult.OpenItemIDs[0],
 		Amount: "50.00", Currency: "ARS", AppliedAt: now,
 	})
@@ -127,18 +133,26 @@ func TestHeadlessBoundaryPersistsTenantJournalPeriodsAndOpenItems(t *testing.T) 
 	}
 	locked := sale
 	locked.CommandID, locked.SourceID, locked.EffectiveAt = uuid.NewString(), "sale-locked", nextYear
+	locked.IdempotencyKey = "integration-sale-locked"
+	locked.IdempotencyHash = strings.Repeat("7", 64)
+	locked.CorrelationID = "correlation-integration-sale-locked"
 	if _, err := bridge.Post(ctx, locked); !errors.Is(err, pymesaccounting.ErrPeriodLocked) {
 		t.Fatalf("locked period accepted: %v", err)
 	}
 
 	if _, err := bridge.ReverseOpenItemApplication(ctx, pymesaccounting.ApplicationReversalCommand{
 		CommandID: uuid.NewString(), OrganizationID: organizationID,
+		IdempotencyKey: "integration-application-reversal", SourceVersion: 1,
+		SnapshotDigest: strings.Repeat("4", 64), CorrelationID: "correlation-integration-application-reversal",
 		ApplicationID: application.ID, ReversedAt: now, Reason: "reverse before journal",
 	}); err != nil {
 		t.Fatal(err)
 	}
 	reversal, err := bridge.Reverse(ctx, pymesaccounting.ReversalCommand{
 		CommandID: uuid.NewString(), OrganizationID: organizationID,
+		IdempotencyKey: "integration-journal-reversal", IdempotencyHash: strings.Repeat("5", 64),
+		SourceVersion: 1, SnapshotDigest: strings.Repeat("6", 64),
+		CorrelationID:          "correlation-integration-journal-reversal",
 		OriginalJournalEntryID: saleResult.JournalEntryID, EffectiveAt: now, Reason: "integration reversal",
 	})
 	if err != nil || reversal.Status != "reversed" || reversal.JournalEntryID == "" {

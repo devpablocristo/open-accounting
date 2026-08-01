@@ -4,12 +4,11 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
 
-	"github.com/HMB-research/open-accounting/internal/accounting"
 	"github.com/shopspring/decimal"
 )
 
@@ -20,67 +19,41 @@ type resolver struct {
 
 func (r resolver) Resolve(_ context.Context, _ string) (Tenant, error) { return r.tenant, r.err }
 
-type guard struct{ err error }
-
-func (g guard) AllowPosting(context.Context, Tenant, time.Time) error { return g.err }
-
 type ledger struct {
-	accounts []accounting.Account
-	entries  map[string]*accounting.JournalEntry
-	posts    int
+	accounts []Account
+	entries  []JournalEntry
 }
 
-func (l *ledger) ListAccounts(context.Context, string, string, bool) ([]accounting.Account, error) {
+func (l *ledger) ListAccounts(context.Context, string, string, bool) ([]Account, error) {
 	return l.accounts, nil
 }
-func (l *ledger) GetJournalEntryBySource(_ context.Context, _ string, _ string, _ string, sourceID string) (*accounting.JournalEntry, error) {
-	entry, ok := l.entries[sourceID]
-	if !ok {
-		return nil, errors.New("not found")
-	}
-	return entry, nil
+func (l *ledger) ListJournalEntries(context.Context, string, string, int) ([]JournalEntry, error) {
+	return append([]JournalEntry(nil), l.entries...), nil
 }
-func (l *ledger) CreateJournalEntry(_ context.Context, _ string, entry *accounting.JournalEntry) error {
-	l.entries[*entry.SourceID] = entry
-	return nil
-}
-func (l *ledger) UpdateJournalEntryStatus(_ context.Context, _ string, _ string, entryID string, status accounting.JournalEntryStatus, _ string, _ ...string) error {
-	for _, entry := range l.entries {
-		if entry.ID == entryID {
-			entry.Status = status
-			l.posts++
-			return nil
-		}
-	}
-	return errors.New("not found")
-}
-func (l *ledger) VoidJournalEntry(context.Context, string, string, string, string, string, *accounting.JournalEntry) error {
-	return nil
-}
-func (l *ledger) GetJournalEntryByID(_ context.Context, _ string, _ string, entryID string) (*accounting.JournalEntry, error) {
-	for _, entry := range l.entries {
-		if entry.ID == entryID {
-			return entry, nil
-		}
-	}
-	return nil, errors.New("not found")
-}
-func (l *ledger) ListJournalEntries(context.Context, string, string, int) ([]accounting.JournalEntry, error) {
-	result := make([]accounting.JournalEntry, 0, len(l.entries))
-	for _, entry := range l.entries {
-		result = append(result, *entry)
-	}
-	return result, nil
-}
-func (l *ledger) GetTrialBalance(context.Context, string, string, time.Time) ([]accounting.AccountBalance, error) {
+func (l *ledger) GetTrialBalance(context.Context, string, string, time.Time) ([]AccountBalance, error) {
 	return nil, nil
 }
 
 func testCommand() PostingCommand {
-	return PostingCommand{CommandID: "command-1", OrganizationID: "org_a", SourceID: "sale_a", SourceVersion: 1, SnapshotDigest: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", EffectiveAt: time.Date(2026, 7, 31, 0, 0, 0, 0, time.UTC), Description: "Sale", Lines: []MoneyLine{{AccountCode: "1100", Debit: "121.00", Credit: "0", Currency: "ARS"}, {AccountCode: "4100", Debit: "0", Credit: "121.00", Currency: "ARS"}}}
+	return PostingCommand{
+		CommandID: "command-1", OrganizationID: "org_a",
+		IdempotencyKey: "posting-command-0001", IdempotencyHash: strings.Repeat("f", 64),
+		CorrelationID: "correlation-command-1",
+		SourceType:    "sales_invoice", SourceID: "sale_a", SourceVersion: 1,
+		SnapshotDigest: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+		EffectiveAt:    time.Date(2026, 7, 31, 0, 0, 0, 0, time.UTC),
+		Description:    "Sale",
+		Lines: []MoneyLine{
+			{AccountCode: "1100", Debit: "121.00", Credit: "0", Currency: "ARS"},
+			{AccountCode: "4100", Debit: "0", Credit: "121.00", Currency: "ARS"},
+		},
+	}
 }
 func testLedger() *ledger {
-	return &ledger{accounts: []accounting.Account{{ID: "cash", Code: "1100", Name: "Cash", AccountType: accounting.AccountTypeAsset, IsActive: true}, {ID: "revenue", Code: "4100", Name: "Revenue", AccountType: accounting.AccountTypeRevenue, IsActive: true}}, entries: map[string]*accounting.JournalEntry{}}
+	return &ledger{accounts: []Account{
+		{ID: "cash", Code: "1100", Name: "Cash", AccountType: AccountTypeAsset, IsActive: true},
+		{ID: "revenue", Code: "4100", Name: "Revenue", AccountType: AccountTypeRevenue, IsActive: true},
+	}}
 }
 
 type boundary struct {
@@ -88,13 +61,25 @@ type boundary struct {
 	hashes   map[string]string
 	periods  []Period
 	items    []OpenItem
+	postings map[string]storedPosting
+	posts    int
+	postErr  error
+	audits   []AuditRecord
+}
+
+type storedPosting struct {
+	digest string
+	result PostingResult
 }
 
 func newBoundary() *boundary {
-	return &boundary{commands: map[string]json.RawMessage{}, hashes: map[string]string{}}
+	return &boundary{
+		commands: map[string]json.RawMessage{},
+		hashes:   map[string]string{},
+		postings: map[string]storedPosting{},
+	}
 }
-func (*boundary) Ping(context.Context) error                            { return nil }
-func (*boundary) AllowPosting(context.Context, Tenant, time.Time) error { return nil }
+func (*boundary) Ping(context.Context) error { return nil }
 func (b *boundary) LoadCommand(_ context.Context, org, operation, key string) (string, json.RawMessage, bool, error) {
 	index := org + ":" + operation + ":" + key
 	result, found := b.commands[index]
@@ -127,50 +112,156 @@ func (b *boundary) TransitionPeriod(_ context.Context, _ Tenant, id, target stri
 	}
 	return Period{}, ErrInvalidPeriod
 }
-func (b *boundary) CreateOpenItems(_ context.Context, _ Tenant, items []OpenItem) error {
-	b.items = append(b.items, items...)
-	return nil
-}
 func (*boundary) ApplyOpenItems(_ context.Context, _ Tenant, commandID, debitID, creditID string, amount decimal.Decimal, currency string, appliedAt time.Time) (OpenItemApplication, error) {
 	return OpenItemApplication{ID: "application-1", CommandID: commandID, DebitOpenItemID: debitID, CreditOpenItemID: creditID, Amount: amount, Currency: currency, AppliedAt: appliedAt}, nil
 }
 func (*boundary) ReverseOpenItemApplication(_ context.Context, _ Tenant, commandID, applicationID string, reversedAt time.Time) (OpenItemApplication, error) {
 	return OpenItemApplication{ID: applicationID, CommandID: commandID, ReversedAt: &reversedAt}, nil
 }
-func (*boundary) ReverseJournalOpenItems(context.Context, Tenant, string, string, string, time.Time) ([]string, error) {
-	return nil, nil
-}
 func (*boundary) Aging(context.Context, Tenant, string, time.Time) (map[string]any, error) {
 	return map[string]any{"items": []any{}}, nil
 }
+func (b *boundary) RecordAudit(_ context.Context, record AuditRecord) error {
+	b.audits = append(b.audits, record)
+	return nil
+}
 
-func TestPostUsesExistingAccountingCoreAndIsIdempotent(t *testing.T) {
+func (b *boundary) PostAtomic(
+	_ context.Context,
+	tenant Tenant,
+	command PostingCommand,
+) (PostingResult, error) {
+	if b.postErr != nil {
+		return PostingResult{}, b.postErr
+	}
+	key := tenant.TenantID + ":" + command.SourceType + ":" +
+		command.SourceID + ":" + strconv.Itoa(command.SourceVersion)
+	if stored, ok := b.postings[key]; ok {
+		if stored.digest != command.SnapshotDigest {
+			return PostingResult{}, ErrIdempotencyKeyReused
+		}
+		result := stored.result
+		result.Status = "duplicate"
+		return result, nil
+	}
+	result := PostingResult{
+		JournalEntryID: PostingSourceUUID(
+			command.SourceType,
+			command.SourceID,
+			command.SourceVersion,
+		),
+		Status: "posted",
+	}
+	for index, line := range command.Lines {
+		if !line.OpenItem {
+			continue
+		}
+		id := PostingOpenItemID(result.JournalEntryID, index)
+		amount, _ := decimal.NewFromString(line.Debit)
+		kind := "receivable"
+		if amount.IsZero() {
+			amount, _ = decimal.NewFromString(line.Credit)
+			kind = "payable"
+		}
+		result.OpenItemIDs = append(result.OpenItemIDs, id)
+		b.items = append(b.items, OpenItem{
+			ID: id, PartyRef: line.PartyRef, Kind: kind,
+			OriginalAmount: amount, RemainingAmount: amount,
+			Currency: line.Currency, JournalEntryID: result.JournalEntryID,
+			SourceDocumentID: command.SourceID, CreatedAt: command.EffectiveAt,
+		})
+	}
+	b.posts++
+	b.postings[key] = storedPosting{digest: command.SnapshotDigest, result: result}
+	return result, nil
+}
+
+func (b *boundary) ReverseAtomic(
+	_ context.Context,
+	_ Tenant,
+	command ReversalCommand,
+) (PostingResult, error) {
+	if b.postErr != nil {
+		return PostingResult{}, b.postErr
+	}
+	return PostingResult{
+		JournalEntryID: PostingSourceUUID(
+			"reversal",
+			command.OriginalJournalEntryID,
+			command.SourceVersion,
+		),
+		Status: "posted",
+	}, nil
+}
+
+func TestPostRequiresAtomicAdapterAndIsIdempotent(t *testing.T) {
 	ledger := testLedger()
-	bridge := NewBridge(resolver{tenant: Tenant{SchemaName: "tenant_acme", TenantID: "tenant-1", ActorID: "worker"}}, ledger, nil)
+	state := newBoundary()
+	bridge := NewBridge(
+		resolver{tenant: Tenant{SchemaName: "tenant_acme", TenantID: "tenant-1", ActorID: "worker"}},
+		ledger,
+		state,
+	)
 	result, err := bridge.Post(context.Background(), testCommand())
 	if err != nil {
 		t.Fatal(err)
 	}
-	if result.Status != "posted" || ledger.posts != 1 {
-		t.Fatalf("result=%+v posts=%d", result, ledger.posts)
+	if result.Status != "posted" || state.posts != 1 {
+		t.Fatalf("result=%+v posts=%d", result, state.posts)
 	}
 	duplicate, err := bridge.Post(context.Background(), testCommand())
 	if err != nil {
 		t.Fatal(err)
 	}
-	if duplicate.Status != "duplicate" || duplicate.JournalEntryID != result.JournalEntryID || ledger.posts != 1 {
-		t.Fatalf("duplicate=%+v posts=%d", duplicate, ledger.posts)
+	if duplicate.Status != "duplicate" || duplicate.JournalEntryID != result.JournalEntryID || state.posts != 1 {
+		t.Fatalf("duplicate=%+v posts=%d", duplicate, state.posts)
+	}
+}
+
+type nonAtomicBoundary struct {
+	BoundaryRepository
+}
+
+func TestPostAndReverseFailClosedWithoutAtomicAdapters(t *testing.T) {
+	bridge := NewBridge(
+		resolver{tenant: Tenant{SchemaName: "tenant_acme", TenantID: "tenant-1"}},
+		testLedger(),
+		nonAtomicBoundary{BoundaryRepository: newBoundary()},
+	)
+	if _, err := bridge.Post(context.Background(), testCommand()); err == nil ||
+		!strings.Contains(err.Error(), "atomic posting adapter not configured") {
+		t.Fatalf("post error=%v", err)
+	}
+	_, err := bridge.Reverse(context.Background(), ReversalCommand{
+		CommandID: "reversal-1", OrganizationID: "org_a",
+		IdempotencyKey:  "reversal-command-0001",
+		IdempotencyHash: strings.Repeat("f", 64), SourceVersion: 1,
+		SnapshotDigest:         strings.Repeat("a", 64),
+		OriginalJournalEntryID: "journal-1",
+		EffectiveAt:            time.Now().UTC(),
+		Reason:                 "correction",
+		CorrelationID:          "correlation-reversal-1",
+	})
+	if err == nil ||
+		!strings.Contains(err.Error(), "atomic reversal adapter not configured") {
+		t.Fatalf("reversal error=%v", err)
 	}
 }
 
 func TestPostRejectsUnprovisionedOrganizationAndLockedPeriod(t *testing.T) {
 	command := testCommand()
 	ledger := testLedger()
-	_, err := NewBridge(resolver{err: errors.New("missing")}, ledger, nil).Post(context.Background(), command)
+	state := newBoundary()
+	_, err := NewBridge(resolver{err: errors.New("missing")}, ledger, state).Post(context.Background(), command)
 	if !errors.Is(err, ErrOrganizationNotProvisioned) {
 		t.Fatalf("got %v", err)
 	}
-	_, err = NewBridge(resolver{tenant: Tenant{SchemaName: "tenant_a", TenantID: "a"}}, ledger, guard{err: fmt.Errorf("closed")}).Post(context.Background(), command)
+	state.postErr = ErrPeriodLocked
+	_, err = NewBridge(
+		resolver{tenant: Tenant{SchemaName: "tenant_a", TenantID: "a"}},
+		ledger,
+		state,
+	).Post(context.Background(), command)
 	if !errors.Is(err, ErrPeriodLocked) {
 		t.Fatalf("got %v", err)
 	}
@@ -178,7 +269,11 @@ func TestPostRejectsUnprovisionedOrganizationAndLockedPeriod(t *testing.T) {
 
 func TestPostRejectsChangedSnapshotForSameSource(t *testing.T) {
 	ledger := testLedger()
-	bridge := NewBridge(resolver{tenant: Tenant{SchemaName: "tenant_a", TenantID: "a"}}, ledger, nil)
+	bridge := NewBridge(
+		resolver{tenant: Tenant{SchemaName: "tenant_a", TenantID: "a"}},
+		ledger,
+		newBoundary(),
+	)
 	command := testCommand()
 	if _, err := bridge.Post(context.Background(), command); err != nil {
 		t.Fatal(err)
@@ -190,17 +285,37 @@ func TestPostRejectsChangedSnapshotForSameSource(t *testing.T) {
 	}
 }
 
+func TestPostingSourceUUIDIncludesSourceType(t *testing.T) {
+	sale := PostingSourceUUID("sales_invoice", "shared-id", 1)
+	purchase := PostingSourceUUID("purchase_invoice", "shared-id", 1)
+	if sale == purchase {
+		t.Fatal("SourceType is missing from PostingSourceUUID")
+	}
+	if sale != PostingSourceUUID("sales_invoice", "shared-id", 1) {
+		t.Fatal("PostingSourceUUID is not deterministic")
+	}
+}
+
 func TestPostRejectsUnbalancedAndInactiveAccounts(t *testing.T) {
 	command := testCommand()
 	command.Lines[1].Credit = "120.00"
-	_, err := NewBridge(resolver{tenant: Tenant{SchemaName: "tenant_a", TenantID: "a"}}, testLedger(), nil).Post(context.Background(), command)
+	_, err := NewBridge(
+		resolver{tenant: Tenant{SchemaName: "tenant_a", TenantID: "a"}},
+		testLedger(),
+		newBoundary(),
+	).Post(context.Background(), command)
 	if err == nil || !strings.Contains(err.Error(), "UNBALANCED_POSTING") {
 		t.Fatalf("got %v", err)
 	}
 	command = testCommand()
 	ledger := testLedger()
-	ledger.accounts[1].IsActive = false
-	_, err = NewBridge(resolver{tenant: Tenant{SchemaName: "tenant_a", TenantID: "a"}}, ledger, nil).Post(context.Background(), command)
+	state := newBoundary()
+	state.postErr = ErrAccountInactive
+	_, err = NewBridge(
+		resolver{tenant: Tenant{SchemaName: "tenant_a", TenantID: "a"}},
+		ledger,
+		state,
+	).Post(context.Background(), command)
 	if !errors.Is(err, ErrAccountInactive) {
 		t.Fatalf("got %v", err)
 	}
@@ -212,7 +327,11 @@ func TestPostCreatesDeterministicOpenItemAndListsAccounts(t *testing.T) {
 	command := testCommand()
 	command.Lines[0].OpenItem = true
 	command.Lines[0].PartyRef = "party-1"
-	bridge := NewBridge(resolver{tenant: Tenant{SchemaName: "tenant_a", TenantID: "a"}}, ledger, nil, state)
+	bridge := NewBridge(
+		resolver{tenant: Tenant{SchemaName: "tenant_a", TenantID: "a"}},
+		ledger,
+		state,
+	)
 	result, err := bridge.Post(context.Background(), command)
 	if err != nil {
 		t.Fatal(err)
@@ -238,7 +357,11 @@ func TestPostCreatesDeterministicOpenItemAndListsAccounts(t *testing.T) {
 
 func TestPeriodsApplicationsReportsAndCommandReceipts(t *testing.T) {
 	state := newBoundary()
-	bridge := NewBridge(resolver{tenant: Tenant{SchemaName: "tenant_a", TenantID: "a"}}, testLedger(), nil, state)
+	bridge := NewBridge(
+		resolver{tenant: Tenant{SchemaName: "tenant_a", TenantID: "a"}},
+		testLedger(),
+		state,
+	)
 	period, err := bridge.CreatePeriod(context.Background(), "org_a", time.Date(2027, 1, 1, 0, 0, 0, 0, time.UTC), time.Date(2027, 12, 31, 0, 0, 0, 0, time.UTC))
 	if err != nil {
 		t.Fatal(err)
@@ -248,7 +371,10 @@ func TestPeriodsApplicationsReportsAndCommandReceipts(t *testing.T) {
 		t.Fatalf("period=%+v err=%v", period, err)
 	}
 	application, err := bridge.ApplyOpenItems(context.Background(), ApplicationCommand{
-		CommandID: "cmd-a", OrganizationID: "org_a", DebitOpenItemID: "debit",
+		CommandID: "cmd-a", OrganizationID: "org_a",
+		IdempotencyKey: "application-command-0001", SourceVersion: 1,
+		SnapshotDigest: strings.Repeat("a", 64), CorrelationID: "correlation-application",
+		DebitOpenItemID:  "debit",
 		CreditOpenItemID: "credit", Amount: "10.50", Currency: "ARS", AppliedAt: time.Now(),
 	})
 	if err != nil || application.ID == "" {

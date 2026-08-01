@@ -8,7 +8,7 @@ import (
 	"strings"
 	"time"
 
-	core "github.com/HMB-research/open-accounting/internal/pymesaccounting"
+	core "github.com/HMB-research/open-accounting/internal/pymesaccounting/core"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -28,6 +28,13 @@ type OpenItem = core.OpenItem
 type OpenItemApplication = core.OpenItemApplication
 
 var (
+	_ core.BoundaryRepository       = (*BoundaryStore)(nil)
+	_ core.AtomicPostingRepository  = (*BoundaryStore)(nil)
+	_ core.AtomicReversalRepository = (*BoundaryStore)(nil)
+	_ core.AuditRecorder            = (*BoundaryStore)(nil)
+)
+
+var (
 	ErrIdempotencyKeyReused   = core.ErrIdempotencyKeyReused
 	ErrInvalidPeriod          = core.ErrInvalidPeriod
 	ErrPeriodOverlap          = core.ErrPeriodOverlap
@@ -44,103 +51,23 @@ func (s *BoundaryStore) Ping(ctx context.Context) error {
 	if s == nil || s.pool == nil {
 		return errors.New("accounting boundary store not configured")
 	}
-	return s.pool.Ping(ctx)
-}
-
-func (s *BoundaryStore) EnsureGlobal(ctx context.Context) error {
-	if err := s.Ping(ctx); err != nil {
+	if err := s.pool.Ping(ctx); err != nil {
 		return err
 	}
-	_, err := s.pool.Exec(ctx, `
-		CREATE TABLE IF NOT EXISTS public.pymes_accounting_commands (
-			organization_id text NOT NULL,
-			operation text NOT NULL,
-			idempotency_key text NOT NULL,
-			payload_hash text NOT NULL,
-			result jsonb NOT NULL,
-			created_at timestamptz NOT NULL DEFAULT now(),
-			PRIMARY KEY (organization_id, operation, idempotency_key)
-		)`)
-	if err != nil {
+	var ready bool
+	if err := s.pool.QueryRow(ctx, `
+		SELECT
+			to_regclass('public.pymes_accounting_organizations') IS NOT NULL
+			AND to_regclass('public.pymes_accounting_commands') IS NOT NULL
+			AND to_regclass('public.pymes_accounting_audit_events') IS NOT NULL
+			AND to_regclass('public.pymes_headless_schema_migrations') IS NOT NULL`).
+		Scan(&ready); err != nil {
 		return err
 	}
-	_, err = s.pool.Exec(ctx, `
-		CREATE TABLE IF NOT EXISTS public.pymes_accounting_organizations (
-			organization_id text PRIMARY KEY,
-			tenant_id uuid NOT NULL UNIQUE REFERENCES public.tenants(id) ON DELETE RESTRICT,
-			schema_name text NOT NULL UNIQUE,
-			display_name text NOT NULL,
-			provisioned_at timestamptz NOT NULL DEFAULT now()
-		)`)
-	return err
-}
-
-func (s *BoundaryStore) EnsureTenant(ctx context.Context, tenant Tenant) error {
-	if strings.TrimSpace(tenant.SchemaName) == "" {
-		return ErrOrganizationNotProvisioned
+	if !ready {
+		return errors.New("headless accounting schema is not migrated")
 	}
-	tx, err := s.pool.Begin(ctx)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = tx.Rollback(ctx) }()
-
-	periods := qualifiedTable(tenant.SchemaName, "pymes_periods")
-	openItems := qualifiedTable(tenant.SchemaName, "pymes_open_items")
-	applications := qualifiedTable(tenant.SchemaName, "pymes_open_item_applications")
-	statements := []string{
-		fmt.Sprintf(`CREATE TABLE IF NOT EXISTS %s (
-			id uuid PRIMARY KEY,
-			starts_on date NOT NULL,
-			ends_on date NOT NULL,
-			status text NOT NULL CHECK (status IN ('open', 'soft_closed', 'locked')),
-			created_at timestamptz NOT NULL DEFAULT now(),
-			updated_at timestamptz NOT NULL DEFAULT now(),
-			CHECK (starts_on <= ends_on),
-			UNIQUE (starts_on, ends_on)
-		)`, periods),
-		fmt.Sprintf(`CREATE TABLE IF NOT EXISTS %s (
-			id uuid PRIMARY KEY,
-			party_ref text,
-			kind text NOT NULL CHECK (kind IN ('debit', 'credit')),
-			original_amount numeric NOT NULL CHECK (original_amount > 0),
-			remaining_amount numeric NOT NULL CHECK (remaining_amount >= 0),
-			currency char(3) NOT NULL,
-			journal_entry_id uuid NOT NULL,
-			source_document_id text,
-			created_at timestamptz NOT NULL,
-			UNIQUE (journal_entry_id, id)
-		)`, openItems),
-		fmt.Sprintf(`CREATE TABLE IF NOT EXISTS %s (
-			id uuid PRIMARY KEY,
-			command_id uuid NOT NULL UNIQUE,
-			debit_open_item_id uuid NOT NULL REFERENCES %s(id),
-			credit_open_item_id uuid NOT NULL REFERENCES %s(id),
-			amount numeric NOT NULL CHECK (amount > 0),
-			currency char(3) NOT NULL,
-			applied_at timestamptz NOT NULL,
-			reversal_command_id uuid UNIQUE,
-			reversed_at timestamptz,
-			created_at timestamptz NOT NULL DEFAULT now()
-		)`, applications, openItems, openItems),
-		fmt.Sprintf(`ALTER TABLE %s ADD COLUMN IF NOT EXISTS reversal_command_id uuid UNIQUE`, applications),
-		fmt.Sprintf(`ALTER TABLE %s ADD COLUMN IF NOT EXISTS reversed_at timestamptz`, applications),
-	}
-	for _, statement := range statements {
-		if _, err = tx.Exec(ctx, statement); err != nil {
-			return err
-		}
-	}
-	now := s.now().UTC()
-	start := time.Date(now.Year(), time.January, 1, 0, 0, 0, 0, time.UTC)
-	end := time.Date(now.Year(), time.December, 31, 0, 0, 0, 0, time.UTC)
-	if _, err = tx.Exec(ctx, fmt.Sprintf(`
-		INSERT INTO %s (id, starts_on, ends_on, status)
-		VALUES ($1, $2, $3, 'open')
-		ON CONFLICT (starts_on, ends_on) DO NOTHING`, periods), uuid.NewString(), start, end); err != nil {
-		return err
-	}
-	return tx.Commit(ctx)
+	return nil
 }
 
 func (s *BoundaryStore) LoadCommand(ctx context.Context, organizationID, operation, key string) (string, json.RawMessage, bool, error) {
@@ -177,14 +104,48 @@ func (s *BoundaryStore) SaveCommand(ctx context.Context, organizationID, operati
 	if tag.RowsAffected() == 1 {
 		return nil
 	}
-	storedHash, storedResult, found, err := s.LoadCommand(ctx, organizationID, operation, key)
+	storedHash, _, found, err := s.LoadCommand(ctx, organizationID, operation, key)
 	if err != nil {
 		return err
 	}
-	if !found || storedHash != payloadHash || string(storedResult) != string(encoded) {
+	if !found || storedHash != payloadHash {
 		return ErrIdempotencyKeyReused
 	}
 	return nil
+}
+
+func (s *BoundaryStore) RecordAudit(ctx context.Context, record core.AuditRecord) error {
+	if _, err := uuid.Parse(record.ID); err != nil {
+		return errors.New("invalid accounting audit identifier")
+	}
+	if strings.TrimSpace(record.OrganizationID) == "" ||
+		strings.TrimSpace(record.Action) == "" ||
+		strings.TrimSpace(record.CommandID) == "" ||
+		strings.TrimSpace(record.ResourceType) == "" ||
+		strings.TrimSpace(record.ResourceID) == "" ||
+		strings.TrimSpace(record.ActorRef) == "" ||
+		strings.TrimSpace(record.WorkloadRef) == "" ||
+		strings.TrimSpace(record.RequestID) == "" ||
+		strings.TrimSpace(record.CorrelationID) == "" ||
+		strings.TrimSpace(record.TokenID) == "" ||
+		(record.Outcome != "succeeded" && record.Outcome != "replayed" && record.Outcome != "rejected") {
+		return errors.New("invalid accounting audit record")
+	}
+	if record.CreatedAt.IsZero() {
+		record.CreatedAt = s.now().UTC()
+	}
+	_, err := s.pool.Exec(ctx, `
+		INSERT INTO public.pymes_accounting_audit_events
+			(id, organization_id, action, command_id, resource_type,
+			 resource_id, actor_ref, workload_ref, request_id, correlation_id,
+			 token_id, outcome, created_at)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)
+		ON CONFLICT (organization_id, action, command_id) DO NOTHING`,
+		record.ID, record.OrganizationID, record.Action, record.CommandID,
+		record.ResourceType, record.ResourceID, record.ActorRef,
+		record.WorkloadRef, record.RequestID, record.CorrelationID,
+		record.TokenID, record.Outcome, record.CreatedAt.UTC())
+	return err
 }
 
 func (s *BoundaryStore) ListPeriods(ctx context.Context, tenant Tenant) ([]Period, error) {
@@ -212,8 +173,16 @@ func (s *BoundaryStore) CreatePeriod(ctx context.Context, tenant Tenant, startsO
 	if startsOn.IsZero() || endsOn.IsZero() || startsOn.After(endsOn) {
 		return Period{}, ErrInvalidPeriod
 	}
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return Period{}, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	if err := lockTenantPeriods(ctx, tx, tenant, false); err != nil {
+		return Period{}, err
+	}
 	var overlaps bool
-	err := s.pool.QueryRow(ctx, fmt.Sprintf(`
+	err = tx.QueryRow(ctx, fmt.Sprintf(`
 		SELECT EXISTS (
 			SELECT 1 FROM %s
 			WHERE daterange(starts_on, ends_on, '[]') && daterange($1::date, $2::date, '[]')
@@ -225,19 +194,32 @@ func (s *BoundaryStore) CreatePeriod(ctx context.Context, tenant Tenant, startsO
 		return Period{}, ErrPeriodOverlap
 	}
 	period := Period{ID: uuid.NewString(), StartsOn: startsOn.Format("2006-01-02"), EndsOn: endsOn.Format("2006-01-02"), Status: "open"}
-	_, err = s.pool.Exec(ctx, fmt.Sprintf(`
+	if _, err = tx.Exec(ctx, fmt.Sprintf(`
 		INSERT INTO %s (id, starts_on, ends_on, status)
 		VALUES ($1, $2, $3, $4)`, qualifiedTable(tenant.SchemaName, "pymes_periods")),
-		period.ID, startsOn, endsOn, period.Status)
-	return period, err
+		period.ID, startsOn, endsOn, period.Status); err != nil {
+		return Period{}, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return Period{}, err
+	}
+	return period, nil
 }
 
 func (s *BoundaryStore) TransitionPeriod(ctx context.Context, tenant Tenant, periodID, target string) (Period, error) {
 	if target != "soft_closed" && target != "locked" {
 		return Period{}, ErrInvalidPeriod
 	}
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return Period{}, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	if err := lockTenantPeriods(ctx, tx, tenant, false); err != nil {
+		return Period{}, err
+	}
 	var period Period
-	err := s.pool.QueryRow(ctx, fmt.Sprintf(`
+	err = tx.QueryRow(ctx, fmt.Sprintf(`
 		UPDATE %s
 		SET status = $2, updated_at = now()
 		WHERE id = $1
@@ -252,52 +234,13 @@ func (s *BoundaryStore) TransitionPeriod(ctx context.Context, tenant Tenant, per
 	if errors.Is(err, pgx.ErrNoRows) {
 		return Period{}, ErrInvalidPeriod
 	}
-	return period, err
-}
-
-func (s *BoundaryStore) AllowPosting(ctx context.Context, tenant Tenant, effectiveAt time.Time) error {
-	var total int
-	if err := s.pool.QueryRow(ctx, fmt.Sprintf(`SELECT count(*) FROM %s`, qualifiedTable(tenant.SchemaName, "pymes_periods"))).Scan(&total); err != nil {
-		return err
-	}
-	if total == 0 {
-		return nil
-	}
-	var status string
-	err := s.pool.QueryRow(ctx, fmt.Sprintf(`
-		SELECT status FROM %s
-		WHERE $1::date BETWEEN starts_on AND ends_on
-		ORDER BY starts_on DESC LIMIT 1`, qualifiedTable(tenant.SchemaName, "pymes_periods")), effectiveAt.UTC()).Scan(&status)
-	if errors.Is(err, pgx.ErrNoRows) || (err == nil && status != "open") {
-		return ErrPeriodLocked
-	}
-	return err
-}
-
-func (s *BoundaryStore) CreateOpenItems(ctx context.Context, tenant Tenant, items []OpenItem) error {
-	if len(items) == 0 {
-		return nil
-	}
-	tx, err := s.pool.Begin(ctx)
 	if err != nil {
-		return err
+		return Period{}, err
 	}
-	defer func() { _ = tx.Rollback(ctx) }()
-	table := qualifiedTable(tenant.SchemaName, "pymes_open_items")
-	for _, item := range items {
-		_, err = tx.Exec(ctx, fmt.Sprintf(`
-			INSERT INTO %s
-				(id, party_ref, kind, original_amount, remaining_amount, currency,
-				 journal_entry_id, source_document_id, created_at)
-			VALUES ($1,$2,$3,$4,$4,$5,$6,$7,$8)
-			ON CONFLICT (id) DO NOTHING`, table),
-			item.ID, nullableString(item.PartyRef), item.Kind, item.OriginalAmount,
-			item.Currency, item.JournalEntryID, nullableString(item.SourceDocumentID), item.CreatedAt)
-		if err != nil {
-			return err
-		}
+	if err := tx.Commit(ctx); err != nil {
+		return Period{}, err
 	}
-	return tx.Commit(ctx)
+	return period, nil
 }
 
 func (s *BoundaryStore) ApplyOpenItems(ctx context.Context, tenant Tenant, commandID, debitID, creditID string, amount decimal.Decimal, currency string, appliedAt time.Time) (OpenItemApplication, error) {
@@ -435,77 +378,6 @@ func (s *BoundaryStore) ReverseOpenItemApplication(ctx context.Context, tenant T
 	}
 	result.DebitRemainingAmount, result.CreditRemainingAmount, result.ReversedAt = debitRemaining, creditRemaining, &reversedAt
 	return result, tx.Commit(ctx)
-}
-
-func (s *BoundaryStore) ReverseJournalOpenItems(ctx context.Context, tenant Tenant, commandID, originalJournalEntryID, reversalJournalEntryID string, effectiveAt time.Time) ([]string, error) {
-	tx, err := s.pool.Begin(ctx)
-	if err != nil {
-		return nil, err
-	}
-	defer func() { _ = tx.Rollback(ctx) }()
-	openItems := qualifiedTable(tenant.SchemaName, "pymes_open_items")
-	applications := qualifiedTable(tenant.SchemaName, "pymes_open_item_applications")
-	rows, err := tx.Query(ctx, fmt.Sprintf(`
-		SELECT id::text, COALESCE(party_ref,''), kind, remaining_amount, currency, COALESCE(source_document_id,'')
-		FROM %s WHERE journal_entry_id=$1 AND remaining_amount > 0
-		ORDER BY id FOR UPDATE`, openItems), originalJournalEntryID)
-	if err != nil {
-		return nil, err
-	}
-	type remainder struct {
-		id, party, kind, currency, source string
-		amount                            decimal.Decimal
-	}
-	var remainders []remainder
-	for rows.Next() {
-		var value remainder
-		if err := rows.Scan(&value.id, &value.party, &value.kind, &value.amount, &value.currency, &value.source); err != nil {
-			rows.Close()
-			return nil, err
-		}
-		remainders = append(remainders, value)
-	}
-	if err := rows.Err(); err != nil {
-		rows.Close()
-		return nil, err
-	}
-	rows.Close()
-	created := make([]string, 0, len(remainders))
-	for _, remainder := range remainders {
-		reversalItemID := uuid.NewSHA1(uuid.NameSpaceURL, []byte("pymes-v3:reversal-open-item:"+reversalJournalEntryID+":"+remainder.id)).String()
-		opposite := "credit"
-		if remainder.kind == "credit" {
-			opposite = "debit"
-		}
-		if _, err := tx.Exec(ctx, fmt.Sprintf(`
-			INSERT INTO %s
-				(id,party_ref,kind,original_amount,remaining_amount,currency,journal_entry_id,source_document_id,created_at)
-			VALUES ($1,$2,$3,$4,0,$5,$6,$7,$8)
-			ON CONFLICT (id) DO NOTHING`, openItems),
-			reversalItemID, nullableString(remainder.party), opposite, remainder.amount, remainder.currency,
-			reversalJournalEntryID, nullableString(remainder.source), effectiveAt.UTC()); err != nil {
-			return nil, err
-		}
-		if _, err := tx.Exec(ctx, fmt.Sprintf(`UPDATE %s SET remaining_amount=0 WHERE id=$1`, openItems), remainder.id); err != nil {
-			return nil, err
-		}
-		debitID, creditID := remainder.id, reversalItemID
-		if remainder.kind == "credit" {
-			debitID, creditID = reversalItemID, remainder.id
-		}
-		applicationCommandID := uuid.NewSHA1(uuid.NameSpaceURL, []byte("pymes-v3:reversal-application:"+commandID+":"+remainder.id)).String()
-		applicationID := uuid.NewSHA1(uuid.NameSpaceURL, []byte("pymes-v3:reversal-application-id:"+commandID+":"+remainder.id)).String()
-		if _, err := tx.Exec(ctx, fmt.Sprintf(`
-			INSERT INTO %s
-				(id,command_id,debit_open_item_id,credit_open_item_id,amount,currency,applied_at)
-			VALUES ($1,$2,$3,$4,$5,$6,$7)
-			ON CONFLICT (command_id) DO NOTHING`, applications),
-			applicationID, applicationCommandID, debitID, creditID, remainder.amount, remainder.currency, effectiveAt.UTC()); err != nil {
-			return nil, err
-		}
-		created = append(created, reversalItemID)
-	}
-	return created, tx.Commit(ctx)
 }
 
 func (s *BoundaryStore) Aging(ctx context.Context, tenant Tenant, kind string, asOf time.Time) (map[string]any, error) {
