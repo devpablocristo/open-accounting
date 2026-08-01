@@ -25,6 +25,10 @@
 
 CLI access is available via `go run ./cmd/oa`. It bootstraps a tenant-scoped API token once and then uses that token for subsequent reads and mutations.
 
+The private Pymes v3 runtime, migrator and organization-provisioning control
+plane are documented separately in
+[Pymes v3 headless accounting boundary](docs/PYMES_ACCOUNTING_HEADLESS.md).
+
 ---
 
 ## 🎮 Demo
@@ -341,8 +345,8 @@ git push origin feature/your-feature
 
 ### Contributors
 
-Contributor attribution is normalized through [`.mailmap`](.mailmap).
-Use `make verify-contributors` to verify the canonical contributor list.
+Contributor attribution is verified directly from raw Git author, committer, and
+commit-message metadata. Use `make verify-contributors` to verify the contributor list.
 
 ---
 

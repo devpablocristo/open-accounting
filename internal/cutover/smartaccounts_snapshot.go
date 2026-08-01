@@ -1115,7 +1115,7 @@ func nearestGitWorktreeRoot(path string) (string, bool) {
 		absPath = filepath.Dir(absPath)
 	}
 	for {
-		if _, err := os.Stat(filepath.Join(absPath, ".git")); err == nil {
+		if isGitWorktreeMarker(filepath.Join(absPath, ".git")) {
 			return absPath, true
 		}
 		parent := filepath.Dir(absPath)
@@ -1124,6 +1124,38 @@ func nearestGitWorktreeRoot(path string) (string, bool) {
 		}
 		absPath = parent
 	}
+}
+
+func isGitWorktreeMarker(markerPath string) bool {
+	info, err := os.Stat(markerPath)
+	if err != nil {
+		return false
+	}
+	if info.IsDir() {
+		head, err := os.Stat(filepath.Join(markerPath, "HEAD"))
+		return err == nil && !head.IsDir()
+	}
+
+	payload, err := os.ReadFile(markerPath)
+	if err != nil {
+		return false
+	}
+	value := strings.TrimSpace(string(payload))
+	const prefix = "gitdir:"
+	if !strings.HasPrefix(value, prefix) {
+		return false
+	}
+	gitDir := strings.TrimSpace(strings.TrimPrefix(value, prefix))
+	if gitDir == "" {
+		return false
+	}
+	if !filepath.IsAbs(gitDir) {
+		gitDir = filepath.Join(filepath.Dir(markerPath), gitDir)
+	}
+	// The marker is trusted only as a Git worktree hint. This performs a
+	// metadata lookup for HEAD and never reads from or writes to gitDir.
+	head, err := os.Stat(filepath.Join(gitDir, "HEAD")) // #nosec G703
+	return err == nil && !head.IsDir()
 }
 
 func shellQuote(value string) string {

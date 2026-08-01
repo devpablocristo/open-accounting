@@ -194,7 +194,7 @@ func TestPrepareSmartAccountsSnapshotHashIgnoresGeneratedAtAndOutputDir(t *testi
 
 func TestPrepareSmartAccountsSnapshotWarnsWhenUsingGitWorktree(t *testing.T) {
 	repoDir := t.TempDir()
-	require.NoError(t, os.Mkdir(filepath.Join(repoDir, ".git"), 0o755))
+	markSmartAccountsTestGitWorktree(t, repoDir)
 	sourceDir := filepath.Join(repoDir, "private", "smartaccounts-export")
 	outputDir := filepath.Join(repoDir, "private", "smartaccounts-prepared")
 	require.NoError(t, os.MkdirAll(sourceDir, 0o755))
@@ -212,7 +212,7 @@ func TestPrepareSmartAccountsSnapshotWarnsWhenUsingGitWorktree(t *testing.T) {
 
 func TestPrepareSmartAccountsSnapshotRejectsPublicOpenAccountingWorktree(t *testing.T) {
 	repoDir := t.TempDir()
-	require.NoError(t, os.Mkdir(filepath.Join(repoDir, ".git"), 0o755))
+	markSmartAccountsTestGitWorktree(t, repoDir)
 	require.NoError(t, os.WriteFile(filepath.Join(repoDir, "go.mod"), []byte("module github.com/HMB-research/open-accounting\n"), 0o644))
 	sourceDir := filepath.Join(repoDir, "private", "smartaccounts-export")
 	outputDir := filepath.Join(repoDir, "private", "smartaccounts-prepared")
@@ -224,6 +224,27 @@ func TestPrepareSmartAccountsSnapshotRejectsPublicOpenAccountingWorktree(t *test
 		OutputDir: outputDir,
 	})
 	require.ErrorContains(t, err, "must not be inside public Open Accounting Git worktree")
+}
+
+func TestGitWorktreeFileMarkerEdges(t *testing.T) {
+	root := t.TempDir()
+	markerPath := filepath.Join(root, ".git")
+
+	require.NoError(t, os.WriteFile(markerPath, []byte("not-a-gitdir"), 0o644))
+	require.False(t, isGitWorktreeMarker(markerPath))
+
+	require.NoError(t, os.WriteFile(markerPath, []byte("gitdir:   "), 0o644))
+	require.False(t, isGitWorktreeMarker(markerPath))
+
+	gitDir := filepath.Join(root, "metadata")
+	require.NoError(t, os.Mkdir(gitDir, 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(gitDir, "HEAD"), []byte("ref: refs/heads/main\n"), 0o644))
+	require.NoError(t, os.WriteFile(markerPath, []byte("gitdir: metadata"), 0o644))
+	require.True(t, isGitWorktreeMarker(markerPath))
+
+	require.NoError(t, os.Chmod(markerPath, 0))
+	defer func() { _ = os.Chmod(markerPath, 0o644) }()
+	require.False(t, isGitWorktreeMarker(markerPath))
 }
 
 func TestSmartAccountsSnapshotHelperEdges(t *testing.T) {
@@ -285,8 +306,15 @@ func TestSmartAccountsSnapshotHelperEdges(t *testing.T) {
 	root, ok = nearestGitWorktreeRoot(t.TempDir())
 	require.False(t, ok)
 	require.Empty(t, root)
+
+	emptyMarkerDir := t.TempDir()
+	require.NoError(t, os.Mkdir(filepath.Join(emptyMarkerDir, ".git"), 0o755))
+	root, ok = nearestGitWorktreeRoot(emptyMarkerDir)
+	require.False(t, ok)
+	require.Empty(t, root)
+
 	repoDir := t.TempDir()
-	require.NoError(t, os.Mkdir(filepath.Join(repoDir, ".git"), 0o755))
+	markSmartAccountsTestGitWorktree(t, repoDir)
 	nestedFile := filepath.Join(repoDir, "nested", "file.csv")
 	require.NoError(t, os.MkdirAll(filepath.Dir(nestedFile), 0o755))
 	require.NoError(t, os.WriteFile(nestedFile, []byte("x"), 0o644))
@@ -302,6 +330,15 @@ func TestSmartAccountsSnapshotHelperEdges(t *testing.T) {
 	require.True(t, isOpenAccountingPublicWorktree(configRepoDir))
 	require.NoError(t, os.WriteFile(filepath.Join(configRepoDir, ".git", "config"), []byte("[remote \"origin\"]\n\turl = https://github.com/HMB-research/open-accounting-smartaccounts-migration-data.git\n"), 0o644))
 	require.False(t, isOpenAccountingPublicWorktree(configRepoDir))
+
+	linkedGitDir := filepath.Join(t.TempDir(), "linked-git-dir")
+	require.NoError(t, os.MkdirAll(linkedGitDir, 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(linkedGitDir, "HEAD"), []byte("ref: refs/heads/main\n"), 0o644))
+	linkedWorktreeDir := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(linkedWorktreeDir, ".git"), []byte("gitdir: "+linkedGitDir+"\n"), 0o644))
+	root, ok = nearestGitWorktreeRoot(linkedWorktreeDir)
+	require.True(t, ok)
+	require.Equal(t, linkedWorktreeDir, root)
 }
 
 func TestSmartAccountsSnapshotRequiresCutoverDateForOpeningBalances(t *testing.T) {
@@ -507,6 +544,13 @@ func copySmartAccountsSnapshotFixture(t *testing.T, destDir, name string) {
 	content, err := os.ReadFile(filepath.Join("testdata", "smartaccounts", name))
 	require.NoError(t, err)
 	require.NoError(t, os.WriteFile(filepath.Join(destDir, name), content, 0o644))
+}
+
+func markSmartAccountsTestGitWorktree(t *testing.T, root string) {
+	t.Helper()
+	gitDir := filepath.Join(root, ".git")
+	require.NoError(t, os.Mkdir(gitDir, 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(gitDir, "HEAD"), []byte("ref: refs/heads/main\n"), 0o644))
 }
 
 func TestSmartAccountsSnapshotDirectWriteErrors(t *testing.T) {

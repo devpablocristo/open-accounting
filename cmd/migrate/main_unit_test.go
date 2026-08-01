@@ -588,6 +588,44 @@ func TestRunMigrationCLIErrorBranchesUnit(t *testing.T) {
 	})
 }
 
+func TestNamedMigrationTableRejectsInvalidIdentifiersUnit(t *testing.T) {
+	ctx := context.Background()
+	pool := newFakeMigrationPool(nil)
+
+	for _, value := range []string{"", "1schema_migrations", "Schema_migrations", "schema-migrations"} {
+		if _, err := migrationTableIdentifier(value); err == nil {
+			t.Fatalf("migrationTableIdentifier(%q) expected error", value)
+		}
+	}
+	if err := ensureMigrationsTableNamed(ctx, pool, "invalid-table"); err == nil {
+		t.Fatal("ensureMigrationsTableNamed expected invalid identifier error")
+	}
+	if _, err := getAppliedMigrationsNamed(ctx, pool, "invalid-table"); err == nil {
+		t.Fatal("getAppliedMigrationsNamed expected invalid identifier error")
+	}
+	if err := migrateUpNamed(ctx, pool, t.TempDir(), 0, "invalid-table"); err == nil {
+		t.Fatal("migrateUpNamed expected invalid identifier error")
+	}
+	if err := migrateDownNamed(ctx, pool, t.TempDir(), 0, "invalid-table"); err == nil {
+		t.Fatal("migrateDownNamed expected invalid identifier error")
+	}
+
+	oldNewMigrationPool := newMigrationPool
+	defer func() {
+		newMigrationPool = oldNewMigrationPool
+	}()
+	newMigrationPool = func(context.Context, string) (migrationPool, error) {
+		return pool, nil
+	}
+	err := runMigrationCLI(ctx, []string{
+		"-db", "postgres://unit",
+		"-table", "invalid-table",
+	}, func(string) string { return "" })
+	if err == nil || !strings.Contains(err.Error(), "invalid migration table name") {
+		t.Fatalf("runMigrationCLI invalid table error = %v", err)
+	}
+}
+
 func TestMainUnitHelperProcess(t *testing.T) {
 	if os.Getenv("GO_WANT_MIGRATE_UNIT_HELPER") != "1" {
 		return

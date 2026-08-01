@@ -57,10 +57,11 @@ func runMigrationCLI(ctx context.Context, args []string, getenv func(string) str
 	// Parse flags
 	flags := flag.NewFlagSet("migrate", flag.ContinueOnError)
 	var (
-		dbURL          = flags.String("db", "", "Database URL (or set DATABASE_URL env)")
-		migrationsPath = flags.String("path", "migrations", "Path to migrations directory")
-		direction      = flags.String("direction", "up", "Migration direction: up or down")
-		steps          = flags.Int("steps", 0, "Number of migrations to apply (0 = all)")
+		dbURL           = flags.String("db", "", "Database URL (or set DATABASE_URL env)")
+		migrationsPath  = flags.String("path", "migrations", "Path to migrations directory")
+		migrationsTable = flags.String("table", "schema_migrations", "Migration metadata table")
+		direction       = flags.String("direction", "up", "Migration direction: up or down")
+		steps           = flags.Int("steps", 0, "Number of migrations to apply (0 = all)")
 	)
 	if err := flags.Parse(args); err != nil {
 		return err
@@ -89,18 +90,21 @@ func runMigrationCLI(ctx context.Context, args []string, getenv func(string) str
 	log.Info().Msg("Connected to database")
 
 	// Ensure migrations table exists
-	if err := ensureMigrationsTable(ctx, pool); err != nil {
+	if _, err := migrationTableIdentifier(*migrationsTable); err != nil {
+		return err
+	}
+	if err := ensureMigrationsTableNamed(ctx, pool, *migrationsTable); err != nil {
 		return fmt.Errorf("failed to create migrations table: %w", err)
 	}
 
 	// Run migrations
 	switch *direction {
 	case "up":
-		if err := migrateUp(ctx, pool, *migrationsPath, *steps); err != nil {
+		if err := migrateUpNamed(ctx, pool, *migrationsPath, *steps, *migrationsTable); err != nil {
 			return fmt.Errorf("migration up failed: %w", err)
 		}
 	case "down":
-		if err := migrateDown(ctx, pool, *migrationsPath, *steps); err != nil {
+		if err := migrateDownNamed(ctx, pool, *migrationsPath, *steps, *migrationsTable); err != nil {
 			return fmt.Errorf("migration down failed: %w", err)
 		}
 	default:
@@ -112,17 +116,33 @@ func runMigrationCLI(ctx context.Context, args []string, getenv func(string) str
 }
 
 func ensureMigrationsTable(ctx context.Context, pool migrationDB) error {
-	_, err := pool.Exec(ctx, `
-		CREATE TABLE IF NOT EXISTS schema_migrations (
+	return ensureMigrationsTableNamed(ctx, pool, "schema_migrations")
+}
+
+func ensureMigrationsTableNamed(ctx context.Context, pool migrationDB, table string) error {
+	identifier, err := migrationTableIdentifier(table)
+	if err != nil {
+		return err
+	}
+	_, err = pool.Exec(ctx, fmt.Sprintf(`
+		CREATE TABLE IF NOT EXISTS %s (
 			version VARCHAR(255) PRIMARY KEY,
 			applied_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 		)
-	`)
+	`, identifier))
 	return err
 }
 
 func getAppliedMigrations(ctx context.Context, pool migrationDB) (map[string]bool, error) {
-	rows, err := pool.Query(ctx, "SELECT version FROM schema_migrations ORDER BY version")
+	return getAppliedMigrationsNamed(ctx, pool, "schema_migrations")
+}
+
+func getAppliedMigrationsNamed(ctx context.Context, pool migrationDB, table string) (map[string]bool, error) {
+	identifier, err := migrationTableIdentifier(table)
+	if err != nil {
+		return nil, err
+	}
+	rows, err := pool.Query(ctx, fmt.Sprintf("SELECT version FROM %s ORDER BY version", identifier))
 	if err != nil {
 		return nil, err
 	}
@@ -161,7 +181,15 @@ func extractVersion(filename string) string {
 }
 
 func migrateUp(ctx context.Context, pool migrationDB, path string, steps int) error {
-	applied, err := getAppliedMigrations(ctx, pool)
+	return migrateUpNamed(ctx, pool, path, steps, "schema_migrations")
+}
+
+func migrateUpNamed(ctx context.Context, pool migrationDB, path string, steps int, table string) error {
+	identifier, err := migrationTableIdentifier(table)
+	if err != nil {
+		return err
+	}
+	applied, err := getAppliedMigrationsNamed(ctx, pool, table)
 	if err != nil {
 		return fmt.Errorf("get applied migrations: %w", err)
 	}
@@ -200,7 +228,7 @@ func migrateUp(ctx context.Context, pool migrationDB, path string, steps int) er
 			return fmt.Errorf("execute migration %s: %w", version, err)
 		}
 
-		if _, err := tx.Exec(ctx, "INSERT INTO schema_migrations (version) VALUES ($1)", version); err != nil {
+		if _, err := tx.Exec(ctx, fmt.Sprintf("INSERT INTO %s (version) VALUES ($1)", identifier), version); err != nil {
 			_ = tx.Rollback(ctx)
 			return fmt.Errorf("record migration %s: %w", version, err)
 		}
@@ -223,7 +251,15 @@ func migrateUp(ctx context.Context, pool migrationDB, path string, steps int) er
 }
 
 func migrateDown(ctx context.Context, pool migrationDB, path string, steps int) error {
-	applied, err := getAppliedMigrations(ctx, pool)
+	return migrateDownNamed(ctx, pool, path, steps, "schema_migrations")
+}
+
+func migrateDownNamed(ctx context.Context, pool migrationDB, path string, steps int, table string) error {
+	identifier, err := migrationTableIdentifier(table)
+	if err != nil {
+		return err
+	}
+	applied, err := getAppliedMigrationsNamed(ctx, pool, table)
 	if err != nil {
 		return fmt.Errorf("get applied migrations: %w", err)
 	}
@@ -269,7 +305,7 @@ func migrateDown(ctx context.Context, pool migrationDB, path string, steps int) 
 			return fmt.Errorf("execute rollback %s: %w", version, err)
 		}
 
-		if _, err := tx.Exec(ctx, "DELETE FROM schema_migrations WHERE version = $1", version); err != nil {
+		if _, err := tx.Exec(ctx, fmt.Sprintf("DELETE FROM %s WHERE version = $1", identifier), version); err != nil {
 			_ = tx.Rollback(ctx)
 			return fmt.Errorf("remove migration record %s: %w", version, err)
 		}
@@ -289,4 +325,18 @@ func migrateDown(ctx context.Context, pool migrationDB, path string, steps int) 
 	}
 
 	return nil
+}
+
+func migrationTableIdentifier(value string) (string, error) {
+	if value == "" {
+		return "", fmt.Errorf("migration table name is required")
+	}
+	for index, character := range value {
+		isLetter := character >= 'a' && character <= 'z'
+		isDigit := character >= '0' && character <= '9'
+		if (!isLetter && !isDigit && character != '_') || (index == 0 && !isLetter) {
+			return "", fmt.Errorf("invalid migration table name %q", value)
+		}
+	}
+	return value, nil
 }

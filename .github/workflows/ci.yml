@@ -86,7 +86,7 @@ jobs:
             esac
 
             case "$file" in
-              .github/workflows/*)
+              .github/workflows/*|Makefile)
                 ci=true
                 ;;
             esac
@@ -234,6 +234,66 @@ jobs:
           path: |
             api
             migrate
+
+  pymes-headless:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    needs: changes
+    if: |
+      needs.changes.outputs.backend == 'true' ||
+      needs.changes.outputs.docker == 'true' ||
+      needs.changes.outputs.ci == 'true' ||
+      github.ref == 'refs/heads/main'
+
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: test
+          POSTGRES_PASSWORD: test
+          POSTGRES_DB: openaccounting_pymes
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Set up Go
+        uses: actions/setup-go@v6
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache: true
+
+      - name: Build private binaries
+        run: make build-pymes-headless
+
+      - name: Run focused unit, race, dependency and vet checks
+        run: make test-pymes-headless
+
+      - name: Apply standalone headless migrations
+        run: |
+          go run ./cmd/migrate \
+            -db "$ACCOUNTING_DATABASE_TEST_URL" \
+            -path migrations/pymes-accounting \
+            -table pymes_headless_schema_migrations
+        env:
+          ACCOUNTING_DATABASE_TEST_URL: postgres://test:test@localhost:5432/openaccounting_pymes?sslmode=disable
+
+      - name: Run PostgreSQL accounting boundary tests
+        run: make test-pymes-headless-integration
+        env:
+          ACCOUNTING_DATABASE_TEST_URL: postgres://test:test@localhost:5432/openaccounting_pymes?sslmode=disable
+
+      - name: Build private Docker targets
+        run: |
+          docker build --target pymes-accounting -t open-accounting:pymes-runtime .
+          docker build --target pymes-accounting-migrate -t open-accounting:pymes-migrate .
+          docker build --target pymes-accounting-admin -t open-accounting:pymes-admin .
 
   frontend:
     runs-on: ubuntu-latest
