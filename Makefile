@@ -1,4 +1,4 @@
-.PHONY: all build run test test-coverage test-affected test-backend-coverage test-integration test-integration-coverage test-cli-coverage verify-cli-coverage verify-total-coverage verify-contributors clean docker-build docker-up docker-down migrate help
+.PHONY: all build build-pymes-headless run test test-coverage test-affected test-backend-coverage test-integration test-integration-coverage test-cli-coverage test-pymes-headless test-pymes-headless-integration verify-cli-coverage verify-total-coverage verify-contributors clean docker-build docker-up docker-down migrate help
 
 # Variables
 BINARY_API=api
@@ -12,6 +12,8 @@ GOLANGCI_LINT ?= $(GO_BIN)/golangci-lint
 
 INTEGRATION_PACKAGE_LIST = git grep -l '^//go:build .*integration' -- '*_test.go' | while IFS= read -r file; do dirname "$$file"; done | sort -u | sed 's|^|./|'
 INTEGRATION_PACKAGE_SHARD = scripts/select-integration-packages.sh
+PYMES_HEADLESS_PACKAGES = ./cmd/pymes-accounting ./cmd/pymes-accounting-admin ./internal/pymesaccounting/... ./internal/database/pymesaccounting ./internal/database/pymesaccountingadmin ./internal/pymesaccountingadminhttp
+PYMES_HEADLESS_COVERAGE_PREFIXES = github.com/HMB-research/open-accounting/cmd/pymes-accounting github.com/HMB-research/open-accounting/internal/pymesaccounting github.com/HMB-research/open-accounting/internal/database/pymesaccounting
 
 # Default target
 all: build
@@ -21,6 +23,10 @@ build:
 	@echo "Building..."
 	$(GO) build -o bin/$(BINARY_API) ./cmd/api
 	$(GO) build -o bin/$(BINARY_MIGRATE) ./cmd/migrate
+
+# Build every private Pymes binary without producing repository artifacts.
+build-pymes-headless:
+	CGO_ENABLED=0 $(GO) build ./cmd/pymes-accounting ./cmd/pymes-accounting-admin ./cmd/migrate
 
 # Run the API server locally
 run:
@@ -43,7 +49,7 @@ test-affected:
 # from the same profile. This avoids rerunning cmd/oa after the full test pass.
 test-backend-coverage:
 	$(GO) test -v -race -coverprofile=$(COVERAGE_PROFILE) ./...
-	scripts/verify-total-coverage.sh $(COVERAGE_PROFILE)
+	BACKEND_COVERAGE_EXCLUDE_PREFIXES="$(PYMES_HEADLESS_COVERAGE_PREFIXES)" scripts/verify-total-coverage.sh $(COVERAGE_PROFILE)
 	scripts/verify-cli-coverage.sh $(COVERAGE_PROFILE)
 
 # Run DB-backed integration tests. Packages are discovered from tracked build-tagged tests
@@ -68,6 +74,16 @@ test-integration-coverage:
 test-cli-coverage:
 	$(GO) test ./cmd/oa -coverprofile=$(CLI_COVERAGE_PROFILE) -count=1
 	scripts/verify-cli-coverage.sh $(CLI_COVERAGE_PROFILE)
+
+# Verify the private Pymes binaries remain headless and dependency-isolated.
+test-pymes-headless:
+	$(GO) test -race $(PYMES_HEADLESS_PACKAGES)
+	$(GO) vet $(PYMES_HEADLESS_PACKAGES)
+
+# Exercise atomic posting, immutable reversals, exact FX, tenant provisioning
+# and restricted runtime privileges against PostgreSQL.
+test-pymes-headless-integration:
+	$(GO) test -p 1 -v -race -tags=integration ./internal/pymesaccounting
 
 verify-cli-coverage:
 	scripts/verify-cli-coverage.sh $(COVERAGE_PROFILE)
@@ -177,7 +193,10 @@ help:
 	@echo "  make test-affected  - Run tests selected from changed files"
 	@echo "  make test-backend-coverage - Run backend tests and enforce exact backend plus CLI coverage"
 	@echo "  make test-cli-coverage - Enforce 100% cmd/oa coverage"
-	@echo "  make verify-contributors - Verify mailmapped contributor attribution"
+	@echo "  make build-pymes-headless - Build the private runtime, admin and migrator"
+	@echo "  make test-pymes-headless - Test, race-check and vet the private boundary"
+	@echo "  make test-pymes-headless-integration - Run its PostgreSQL integration suite"
+	@echo "  make verify-contributors - Verify raw contributor attribution"
 	@echo "  make lint           - Run linter"
 	@echo "  make fmt            - Format code"
 	@echo "  make clean          - Clean build artifacts"
