@@ -734,3 +734,35 @@ jobs:
           tags: openaccounting/api:latest
           cache-from: type=gha
           cache-to: type=gha,mode=max
+
+  ci-gate:
+    name: CI gate
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    if: ${{ always() }}
+    needs:
+      - changes
+      - contributor-attribution
+      - test
+      - lint
+      - integration-test
+      - build
+      - pymes-headless
+      - frontend
+      - e2e-smoke
+      - e2e
+      - e2e-demo
+      - docker
+    steps:
+      - name: Require every CI job to succeed or be intentionally skipped
+        env:
+          NEEDS_JSON: ${{ toJSON(needs) }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          jq -e '
+            all(.[];
+              .result == "success" or
+              .result == "skipped"
+            )
+          ' <<<"${NEEDS_JSON}" >/dev/null
