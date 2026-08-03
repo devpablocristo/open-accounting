@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -15,6 +16,7 @@ import (
 
 var (
 	ErrOrganizationNotProvisioned = errors.New("ORG_NOT_PROVISIONED")
+	ErrServiceUnavailable         = errors.New("SERVICE_UNAVAILABLE")
 	ErrAccountInactive            = errors.New("ACCOUNT_INACTIVE")
 	ErrIdempotencyKeyReused       = errors.New("IDEMPOTENCY_KEY_REUSED")
 	ErrPeriodLocked               = errors.New("PERIOD_LOCKED")
@@ -29,6 +31,13 @@ var (
 const (
 	PostingJournalSourceType  = "PYMES_V3"
 	ReversalJournalSourceType = "PYMES_V3_REVERSAL"
+
+	AuditActionPostingCompleted             = "posting.completed"
+	AuditActionReversalCompleted            = "reversal.completed"
+	AuditActionApplicationCompleted         = "open_item_application.completed"
+	AuditActionApplicationReversalCompleted = "open_item_application_reversal.completed"
+	AuditActionPeriodCreateCompleted        = "period.create.completed"
+	AuditActionPeriodTransitionCompleted    = "period.transition.completed"
 )
 
 type Tenant struct {
@@ -85,6 +94,32 @@ type AuditRecord struct {
 	CreatedAt      time.Time
 }
 
+// AuditMetadata contains only verified workload identity metadata required to
+// attribute a mutation. Transport-specific request and response models must
+// map into this dependency-free core type before invoking a use case.
+type AuditMetadata struct {
+	ActorRef      string
+	WorkloadRef   string
+	RequestID     string
+	CorrelationID string
+	TokenID       string
+}
+
+func (metadata AuditMetadata) Valid() bool {
+	for _, value := range []string{
+		metadata.ActorRef,
+		metadata.WorkloadRef,
+		metadata.RequestID,
+		metadata.CorrelationID,
+		metadata.TokenID,
+	} {
+		if strings.TrimSpace(value) != value || value == "" || len(value) > 255 {
+			return false
+		}
+	}
+	return true
+}
+
 type MoneyLine struct {
 	AccountCode      string
 	Debit            string
@@ -118,6 +153,7 @@ type PostingCommand struct {
 	Description            string
 	ExchangeRate           string
 	CorrelationID          string
+	Audit                  AuditMetadata
 	Lines                  []MoneyLine
 }
 
@@ -138,12 +174,25 @@ type ReversalCommand struct {
 	EffectiveAt            time.Time
 	Reason                 string
 	CorrelationID          string
+	Audit                  AuditMetadata
+}
+
+// BoundaryCommandMetadata identifies one externally idempotent boundary
+// mutation. PayloadHash is the canonical HTTP payload digest, not a digest
+// reconstructed from persistence models.
+type BoundaryCommandMetadata struct {
+	OrganizationID string
+	CommandID      string
+	IdempotencyKey string
+	PayloadHash    string
+	Audit          AuditMetadata
 }
 
 type ApplicationCommand struct {
 	CommandID        string
 	OrganizationID   string
 	IdempotencyKey   string
+	IdempotencyHash  string
 	SourceVersion    int
 	SnapshotDigest   string
 	DebitOpenItemID  string
@@ -152,18 +201,21 @@ type ApplicationCommand struct {
 	Currency         string
 	AppliedAt        time.Time
 	CorrelationID    string
+	Audit            AuditMetadata
 }
 
 type ApplicationReversalCommand struct {
-	CommandID      string
-	OrganizationID string
-	IdempotencyKey string
-	SourceVersion  int
-	SnapshotDigest string
-	ApplicationID  string
-	ReversedAt     time.Time
-	Reason         string
-	CorrelationID  string
+	CommandID       string
+	OrganizationID  string
+	IdempotencyKey  string
+	IdempotencyHash string
+	SourceVersion   int
+	SnapshotDigest  string
+	ApplicationID   string
+	ReversedAt      time.Time
+	Reason          string
+	CorrelationID   string
+	Audit           AuditMetadata
 }
 
 type AccountType string
@@ -286,11 +338,29 @@ type AccountBalance struct {
 	NetBalance    decimal.Decimal `json:"net_balance"`
 }
 
+// JournalEntryCursor is the stable keyset boundary for the general ledger.
+// It deliberately contains database-neutral domain values; transport adapters
+// are responsible for encoding it as an opaque cursor.
+type JournalEntryCursor struct {
+	EntryDate time.Time
+	CreatedAt time.Time
+	ID        string
+}
+
+// JournalEntryPageRequest describes one keyset page. Limit is the positive
+// number of rows the adapter must fetch, so callers request page size + 1 to
+// detect a following page without a separate count query.
+type JournalEntryPageRequest struct {
+	AsOfDate time.Time
+	After    *JournalEntryCursor
+	Limit    int
+}
+
 // LedgerReader is the outbound, read-only port required by the headless
 // application. Adapters implement it without importing the application layer.
 type LedgerReader interface {
 	ListAccounts(context.Context, string, string, bool) ([]Account, error)
-	ListJournalEntries(context.Context, string, string, int) ([]JournalEntry, error)
+	ListJournalEntries(context.Context, string, string, JournalEntryPageRequest) ([]JournalEntry, error)
 	GetTrialBalance(context.Context, string, string, time.Time) ([]AccountBalance, error)
 }
 
@@ -309,20 +379,30 @@ type BoundaryRepository interface {
 	CreatePeriod(context.Context, Tenant, time.Time, time.Time) (Period, error)
 	TransitionPeriod(context.Context, Tenant, string, string) (Period, error)
 	ApplyOpenItems(context.Context, Tenant, string, string, string, decimal.Decimal, string, time.Time) (OpenItemApplication, error)
-	ReverseOpenItemApplication(context.Context, Tenant, string, string, time.Time) (OpenItemApplication, error)
+	ReverseOpenItemApplication(context.Context, Tenant, string, string, time.Time, string) (OpenItemApplication, error)
 	Aging(context.Context, Tenant, string, time.Time) (map[string]any, error)
 }
 
 // AtomicPostingRepository persists the source claim, immutable journal entry,
-// posted state and open items in one transaction.
+// posted state, open items, receipt and completed audit in one transaction.
 type AtomicPostingRepository interface {
 	PostAtomic(context.Context, Tenant, PostingCommand) (PostingResult, error)
 }
 
 // AtomicReversalRepository creates a compensating entry without mutating the
-// original and commits its idempotency claim in the same transaction.
+// original and commits its claim, receipt and completed audit in that same
+// transaction.
 type AtomicReversalRepository interface {
 	ReverseAtomic(context.Context, Tenant, ReversalCommand) (PostingResult, error)
+}
+
+// AtomicBoundaryRepository commits each boundary mutation, its canonical
+// idempotency receipt and completed audit event in one database transaction.
+type AtomicBoundaryRepository interface {
+	CreatePeriodAtomic(context.Context, Tenant, BoundaryCommandMetadata, time.Time, time.Time) (Period, bool, error)
+	TransitionPeriodAtomic(context.Context, Tenant, BoundaryCommandMetadata, string, string) (Period, bool, error)
+	ApplyOpenItemsAtomic(context.Context, Tenant, ApplicationCommand, decimal.Decimal) (OpenItemApplication, bool, error)
+	ReverseOpenItemApplicationAtomic(context.Context, Tenant, ApplicationReversalCommand) (OpenItemApplication, bool, error)
 }
 
 type AuditRecorder interface {

@@ -8,6 +8,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
@@ -136,7 +137,9 @@ func (h *HTTPHandler) postingCommand(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if found {
-		if !h.recordAudit(w, r, replay, "posting.replayed", "journal_entry", replay.JournalEntryID, "replayed") {
+		if !h.recordReplayAudits(
+			w, r, replay, "posting", "journal_entry", replay.JournalEntryID,
+		) {
 			return
 		}
 		writeJSON(w, http.StatusOK, replay)
@@ -163,7 +166,9 @@ func (h *HTTPHandler) postingCommand(w http.ResponseWriter, r *http.Request) {
 		SourceID: input.Source.ID, SourceVersion: input.SourceVersion, SnapshotDigest: input.SnapshotDigest,
 		RelatedSource: relatedSource, OriginalJournalEntryID: input.OriginalJournalEntryID,
 		EffectiveAt: input.EffectiveAt, Description: input.Description, ExchangeRate: input.ExchangeRate,
-		CorrelationID: verifiedIdentity.CorrelationID, Lines: lines,
+		CorrelationID: verifiedIdentity.CorrelationID,
+		Audit:         commandAuditMetadata(verifiedIdentity),
+		Lines:         lines,
 	})
 	if err != nil {
 		writeBridgeError(w, err)
@@ -239,7 +244,9 @@ func (h *HTTPHandler) reversal(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if found {
-		if !h.recordAudit(w, r, replay, "reversal.replayed", "journal_entry", replay.JournalEntryID, "replayed") {
+		if !h.recordReplayAudits(
+			w, r, replay, "reversal", "journal_entry", replay.JournalEntryID,
+		) {
 			return
 		}
 		writeJSON(w, http.StatusOK, replay)
@@ -251,6 +258,7 @@ func (h *HTTPHandler) reversal(w http.ResponseWriter, r *http.Request) {
 		SourceVersion: input.SourceVersion, SnapshotDigest: input.SnapshotDigest,
 		OriginalJournalEntryID: input.OriginalJournalEntryID, EffectiveAt: input.EffectiveAt,
 		Reason: input.Reason, CorrelationID: verifiedIdentity.CorrelationID,
+		Audit: commandAuditMetadata(verifiedIdentity),
 	})
 	if err != nil {
 		writeBridgeError(w, err)
@@ -324,19 +332,22 @@ func (h *HTTPHandler) openItemApplication(w http.ResponseWriter, r *http.Request
 		return
 	}
 	if found {
-		if !h.recordAudit(w, r, replay, "open_item_application.replayed", "application", replay.ApplicationID, "replayed") {
+		if !h.recordReplayAudits(
+			w, r, replay, "open_item_application", "application", replay.ApplicationID,
+		) {
 			return
 		}
 		writeJSON(w, http.StatusOK, replay)
 		return
 	}
-	result, err := h.bridge.ApplyOpenItems(r.Context(), ApplicationCommand{
+	result, replayed, err := h.bridge.ApplyOpenItemsIdempotent(r.Context(), ApplicationCommand{
 		CommandID: input.CommandID, OrganizationID: organizationID,
-		IdempotencyKey: key, SourceVersion: input.SourceVersion,
+		IdempotencyKey: key, IdempotencyHash: hash, SourceVersion: input.SourceVersion,
 		SnapshotDigest:  input.SnapshotDigest,
 		DebitOpenItemID: input.DebitOpenItemID, CreditOpenItemID: input.CreditOpenItemID,
 		Amount: input.Amount.Amount, Currency: input.Amount.Currency, AppliedAt: input.AppliedAt,
 		CorrelationID: verifiedIdentity.CorrelationID,
+		Audit:         commandAuditMetadata(verifiedIdentity),
 	})
 	if err != nil {
 		writeBridgeError(w, err)
@@ -355,10 +366,20 @@ func (h *HTTPHandler) openItemApplication(w http.ResponseWriter, r *http.Request
 		writeBridgeError(w, err)
 		return
 	}
-	if !h.recordAudit(w, r, event, "open_item_application.completed", "application", event.ApplicationID, "succeeded") {
+	if _, err := h.bridge.ReplayCommand(r.Context(), organizationID, "open_item_application", key, hash, &event); err != nil {
+		writeBridgeError(w, err)
 		return
 	}
-	writeJSON(w, http.StatusCreated, event)
+	outcome := "succeeded"
+	status := http.StatusCreated
+	if replayed {
+		outcome = "replayed"
+		status = http.StatusOK
+	}
+	if !h.recordAudit(w, r, event, "open_item_application.completed", "application", event.ApplicationID, outcome) {
+		return
+	}
+	writeJSON(w, status, event)
 }
 
 func (h *HTTPHandler) openItemApplicationReversal(w http.ResponseWriter, r *http.Request) {
@@ -393,18 +414,26 @@ func (h *HTTPHandler) openItemApplicationReversal(w http.ResponseWriter, r *http
 		return
 	}
 	if found {
-		if !h.recordAudit(w, r, replay, "open_item_application_reversal.replayed", "application", replay.ApplicationID, "replayed") {
+		if !h.recordReplayAudits(
+			w,
+			r,
+			replay,
+			"open_item_application_reversal",
+			"application",
+			replay.ApplicationID,
+		) {
 			return
 		}
 		writeJSON(w, http.StatusOK, replay)
 		return
 	}
-	result, err := h.bridge.ReverseOpenItemApplication(r.Context(), ApplicationReversalCommand{
+	result, replayed, err := h.bridge.ReverseOpenItemApplicationIdempotent(r.Context(), ApplicationReversalCommand{
 		CommandID: input.CommandID, OrganizationID: organizationID, ApplicationID: input.ApplicationID,
-		IdempotencyKey: key, SourceVersion: input.SourceVersion,
+		IdempotencyKey: key, IdempotencyHash: hash, SourceVersion: input.SourceVersion,
 		SnapshotDigest: input.SnapshotDigest,
 		ReversedAt:     input.ReversedAt, Reason: input.Reason,
 		CorrelationID: verifiedIdentity.CorrelationID,
+		Audit:         commandAuditMetadata(verifiedIdentity),
 	})
 	if err != nil {
 		writeBridgeError(w, err)
@@ -423,10 +452,20 @@ func (h *HTTPHandler) openItemApplicationReversal(w http.ResponseWriter, r *http
 		writeBridgeError(w, err)
 		return
 	}
-	if !h.recordAudit(w, r, event, "open_item_application_reversal.completed", "application", event.ApplicationID, "succeeded") {
+	if _, err := h.bridge.ReplayCommand(r.Context(), organizationID, "open_item_application_reversal", key, hash, &event); err != nil {
+		writeBridgeError(w, err)
 		return
 	}
-	writeJSON(w, http.StatusCreated, event)
+	outcome := "succeeded"
+	status := http.StatusCreated
+	if replayed {
+		outcome = "replayed"
+		status = http.StatusOK
+	}
+	if !h.recordAudit(w, r, event, "open_item_application_reversal.completed", "application", event.ApplicationID, outcome) {
+		return
+	}
+	writeJSON(w, status, event)
 }
 
 func (h *HTTPHandler) accounts(w http.ResponseWriter, r *http.Request) {
@@ -460,6 +499,7 @@ func (h *HTTPHandler) createPeriod(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	verifiedIdentity := requestIdentity(r)
 	key, ok := requireIdempotencyKey(w, r)
 	if !ok {
 		return
@@ -480,6 +520,15 @@ func (h *HTTPHandler) createPeriod(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if found {
+		event := accountingEvent{
+			CommandID:      boundaryCommandID(organizationID, "create_period", key),
+			OrganizationID: organizationID,
+		}
+		if !h.recordAudit(
+			w, r, event, "period.create.replayed", "period", replay.ID, "replayed",
+		) {
+			return
+		}
 		writeJSON(w, http.StatusOK, replay)
 		return
 	}
@@ -489,16 +538,40 @@ func (h *HTTPHandler) createPeriod(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "VALIDATION_ERROR")
 		return
 	}
-	period, err := h.bridge.CreatePeriod(r.Context(), organizationID, start, end)
+	period, replayed, err := h.bridge.CreatePeriodIdempotent(
+		r.Context(),
+		BoundaryCommandMetadata{
+			OrganizationID: organizationID,
+			CommandID: boundaryCommandID(
+				organizationID,
+				"create_period",
+				key,
+			),
+			IdempotencyKey: key,
+			PayloadHash:    hash,
+			Audit:          commandAuditMetadata(verifiedIdentity),
+		},
+		start,
+		end,
+	)
 	if err != nil {
 		writeBridgeError(w, err)
 		return
 	}
-	if err := h.bridge.RecordCommand(r.Context(), organizationID, "create_period", key, hash, period); err != nil {
-		writeBridgeError(w, err)
-		return
+	status := http.StatusCreated
+	if replayed {
+		status = http.StatusOK
+		event := accountingEvent{
+			CommandID:      boundaryCommandID(organizationID, "create_period", key),
+			OrganizationID: organizationID,
+		}
+		if !h.recordAudit(
+			w, r, event, "period.create.replayed", "period", period.ID, "replayed",
+		) {
+			return
+		}
 	}
-	writeJSON(w, http.StatusCreated, period)
+	writeJSON(w, status, period)
 }
 
 func (h *HTTPHandler) transitionPeriod(w http.ResponseWriter, r *http.Request) {
@@ -506,6 +579,7 @@ func (h *HTTPHandler) transitionPeriod(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	verifiedIdentity := requestIdentity(r)
 	key, ok := requireIdempotencyKey(w, r)
 	if !ok {
 		return
@@ -526,17 +600,48 @@ func (h *HTTPHandler) transitionPeriod(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if found {
+		event := accountingEvent{
+			CommandID:      boundaryCommandID(organizationID, operation, key),
+			OrganizationID: organizationID,
+		}
+		if !h.recordAudit(
+			w, r, event, "period.transition.replayed", "period", replay.ID, "replayed",
+		) {
+			return
+		}
 		writeJSON(w, http.StatusOK, replay)
 		return
 	}
-	period, err := h.bridge.TransitionPeriod(r.Context(), organizationID, r.PathValue("periodID"), input.TargetStatus)
+	period, replayed, err := h.bridge.TransitionPeriodIdempotent(
+		r.Context(),
+		BoundaryCommandMetadata{
+			OrganizationID: organizationID,
+			CommandID: boundaryCommandID(
+				organizationID,
+				operation,
+				key,
+			),
+			IdempotencyKey: key,
+			PayloadHash:    hash,
+			Audit:          commandAuditMetadata(verifiedIdentity),
+		},
+		r.PathValue("periodID"),
+		input.TargetStatus,
+	)
 	if err != nil {
 		writeBridgeError(w, err)
 		return
 	}
-	if err := h.bridge.RecordCommand(r.Context(), organizationID, operation, key, hash, period); err != nil {
-		writeBridgeError(w, err)
-		return
+	if replayed {
+		event := accountingEvent{
+			CommandID:      boundaryCommandID(organizationID, operation, key),
+			OrganizationID: organizationID,
+		}
+		if !h.recordAudit(
+			w, r, event, "period.transition.replayed", "period", period.ID, "replayed",
+		) {
+			return
+		}
 	}
 	writeJSON(w, http.StatusOK, period)
 }
@@ -551,7 +656,37 @@ func (h *HTTPHandler) report(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "VALIDATION_ERROR")
 		return
 	}
-	result, err := h.bridge.Report(r.Context(), organizationID, r.PathValue("report"), asOf)
+	report := r.PathValue("report")
+	query := r.URL.Query()
+	options := GeneralLedgerPageOptions{}
+	if report == "general_ledger" {
+		options.Limit = defaultGeneralLedgerPageSize
+		if query.Has("limit") {
+			rawLimit := strings.TrimSpace(query.Get("limit"))
+			limit, parseErr := strconv.Atoi(rawLimit)
+			if parseErr != nil || limit < 1 || limit > maxGeneralLedgerPageSize {
+				writeError(w, http.StatusBadRequest, "VALIDATION_ERROR")
+				return
+			}
+			options.Limit = limit
+		}
+		if query.Has("cursor") {
+			options.Cursor = strings.TrimSpace(query.Get("cursor"))
+			if options.Cursor == "" {
+				writeError(w, http.StatusBadRequest, "VALIDATION_ERROR")
+				return
+			}
+		}
+	} else if query.Has("limit") || query.Has("cursor") {
+		writeError(w, http.StatusBadRequest, "VALIDATION_ERROR")
+		return
+	}
+	var result any
+	if report == "general_ledger" {
+		result, err = h.bridge.GeneralLedgerReport(r.Context(), organizationID, asOf, options)
+	} else {
+		result, err = h.bridge.Report(r.Context(), organizationID, report, asOf)
+	}
 	if err != nil {
 		writeBridgeError(w, err)
 		return
@@ -581,6 +716,70 @@ func (h *HTTPHandler) recordAudit(
 		WorkloadRef: verifiedIdentity.Subject, RequestID: verifiedIdentity.RequestID,
 		CorrelationID: verifiedIdentity.CorrelationID, TokenID: verifiedIdentity.TokenID,
 		Outcome: outcome, CreatedAt: time.Now().UTC(),
+	}); err != nil {
+		writeBridgeError(w, err)
+		return false
+	}
+	return true
+}
+
+func (h *HTTPHandler) recordReplayAudits(
+	w http.ResponseWriter,
+	r *http.Request,
+	event accountingEvent,
+	actionPrefix string,
+	resourceType string,
+	resourceID string,
+) bool {
+	completedOutcome := "succeeded"
+	if event.Status == "duplicate" {
+		completedOutcome = "replayed"
+	}
+	// Current atomic adapters commit the completed audit with the mutation.
+	// Keep this idempotent repair for receipts written by older runtimes and
+	// isolated adapter tests before recording the retry's replay audit.
+	if !h.recordAuditFromEvent(
+		w,
+		r,
+		event,
+		actionPrefix+".completed",
+		resourceType,
+		resourceID,
+		completedOutcome,
+	) {
+		return false
+	}
+	return h.recordAudit(
+		w,
+		r,
+		event,
+		actionPrefix+".replayed",
+		resourceType,
+		resourceID,
+		"replayed",
+	)
+}
+
+func (h *HTTPHandler) recordAuditFromEvent(
+	w http.ResponseWriter,
+	r *http.Request,
+	event accountingEvent,
+	action string,
+	resourceType string,
+	resourceID string,
+	outcome string,
+) bool {
+	if h.bridge == nil {
+		writeError(w, http.StatusServiceUnavailable, "SERVICE_UNAVAILABLE")
+		return false
+	}
+	if err := h.bridge.RecordAudit(r.Context(), AuditRecord{
+		ID: uuid.NewString(), OrganizationID: event.OrganizationID,
+		Action: action, CommandID: event.CommandID,
+		ResourceType: resourceType, ResourceID: resourceID,
+		ActorRef: event.ActorRef, WorkloadRef: event.WorkloadRef,
+		RequestID: event.RequestID, CorrelationID: event.CorrelationID,
+		TokenID: event.TokenID, Outcome: outcome, CreatedAt: time.Now().UTC(),
 	}); err != nil {
 		writeBridgeError(w, err)
 		return false
@@ -629,6 +828,21 @@ func requestIdentity(r *http.Request) InternalIdentity {
 	return identity
 }
 
+func commandAuditMetadata(identity InternalIdentity) AuditMetadata {
+	return AuditMetadata{
+		ActorRef: identity.EffectiveActorRef(), WorkloadRef: identity.Subject,
+		RequestID: identity.RequestID, CorrelationID: identity.CorrelationID,
+		TokenID: identity.TokenID,
+	}
+}
+
+func boundaryCommandID(organizationID string, operation string, key string) string {
+	return uuid.NewSHA1(
+		uuid.NameSpaceURL,
+		[]byte("pymes-v3:accounting-boundary:"+organizationID+":"+operation+":"+key),
+	).String()
+}
+
 func requireIdempotencyKey(w http.ResponseWriter, r *http.Request) (string, bool) {
 	key := strings.TrimSpace(r.Header.Get("Idempotency-Key"))
 	if len(key) < 16 || len(key) > 128 {
@@ -665,6 +879,8 @@ func decodeJSON(r *http.Request, target any) error {
 
 func writeBridgeError(w http.ResponseWriter, err error) {
 	switch {
+	case errors.Is(err, ErrServiceUnavailable):
+		writeError(w, http.StatusServiceUnavailable, "SERVICE_UNAVAILABLE")
 	case errors.Is(err, ErrOrganizationNotProvisioned):
 		writeError(w, http.StatusConflict, "ORG_NOT_PROVISIONED")
 	case errors.Is(err, ErrPeriodLocked):

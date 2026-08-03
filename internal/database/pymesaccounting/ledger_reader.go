@@ -11,6 +11,8 @@ import (
 
 var _ core.LedgerReader = (*BoundaryStore)(nil)
 
+const maxJournalEntryFetchLimit = 501
+
 // ListAccounts reads the chart of accounts directly through PGX. Keeping this
 // adapter in the headless database package prevents the runtime from importing
 // the legacy GORM repository and its unrelated module graph.
@@ -74,14 +76,42 @@ func (s *BoundaryStore) ListJournalEntries(
 	ctx context.Context,
 	schemaName string,
 	tenantID string,
-	limit int,
+	page core.JournalEntryPageRequest,
 ) ([]core.JournalEntry, error) {
 	if s == nil || s.pool == nil {
 		return nil, fmt.Errorf("accounting boundary store not configured")
 	}
-	if limit <= 0 {
-		limit = 50
+	if page.AsOfDate.IsZero() {
+		return nil, fmt.Errorf("list journal entries: as-of date is required")
 	}
+	if page.Limit < 1 || page.Limit > maxJournalEntryFetchLimit {
+		return nil, fmt.Errorf(
+			"list journal entries: limit must be between 1 and %d",
+			maxJournalEntryFetchLimit,
+		)
+	}
+	queryArguments := []any{tenantID, page.AsOfDate.UTC()}
+	pagePredicate := ""
+	limitPlaceholder := 3
+	if page.After != nil {
+		if page.After.EntryDate.IsZero() || page.After.CreatedAt.IsZero() {
+			return nil, fmt.Errorf("list journal entries: cursor boundary is incomplete")
+		}
+		cursorID, err := uuid.Parse(page.After.ID)
+		if err != nil {
+			return nil, fmt.Errorf("list journal entries: invalid cursor id: %w", err)
+		}
+		pagePredicate = `
+		  AND (entry_date, created_at, id) < ($3::date, $4::timestamptz, $5::uuid)`
+		queryArguments = append(
+			queryArguments,
+			page.After.EntryDate.UTC(),
+			page.After.CreatedAt.UTC(),
+			cursorID,
+		)
+		limitPlaceholder = 6
+	}
+	queryArguments = append(queryArguments, page.Limit)
 	rows, err := s.pool.Query(ctx, fmt.Sprintf(`
 		SELECT id::text, tenant_id::text, entry_number, entry_date,
 		       description, COALESCE(reference, ''),
@@ -91,10 +121,13 @@ func (s *BoundaryStore) ListJournalEntries(
 		       COALESCE(void_reason, ''), created_at, created_by::text
 		FROM %s
 		WHERE tenant_id = $1
-		ORDER BY entry_date DESC, created_at DESC
-		LIMIT $2`,
+		  AND entry_date <= $2::date%s
+		ORDER BY entry_date DESC, created_at DESC, id DESC
+		LIMIT $%d`,
 		qualifiedTable(schemaName, "journal_entries"),
-	), tenantID, limit)
+		pagePredicate,
+		limitPlaceholder,
+	), queryArguments...)
 	if err != nil {
 		return nil, fmt.Errorf("list journal entries: %w", err)
 	}
@@ -199,14 +232,14 @@ func (s *BoundaryStore) GetTrialBalance(
 	}
 	rows, err := s.pool.Query(ctx, fmt.Sprintf(`
 		SELECT a.id::text, a.code, a.name, a.account_type,
-		       COALESCE(SUM(jel.debit_amount), 0),
-		       COALESCE(SUM(jel.credit_amount), 0),
+		       COALESCE(SUM(jel.base_debit), 0),
+		       COALESCE(SUM(jel.base_credit), 0),
 		       CASE
 		         WHEN a.account_type IN ('ASSET', 'EXPENSE')
-		           THEN COALESCE(SUM(jel.debit_amount), 0) -
-		                COALESCE(SUM(jel.credit_amount), 0)
-		         ELSE COALESCE(SUM(jel.credit_amount), 0) -
-		              COALESCE(SUM(jel.debit_amount), 0)
+		           THEN COALESCE(SUM(jel.base_debit), 0) -
+		                COALESCE(SUM(jel.base_credit), 0)
+		         ELSE COALESCE(SUM(jel.base_credit), 0) -
+		              COALESCE(SUM(jel.base_debit), 0)
 		       END
 		FROM %s AS je
 		JOIN %s AS jel
@@ -219,8 +252,8 @@ func (s *BoundaryStore) GetTrialBalance(
 		  AND je.entry_date <= $2
 		  AND je.status = $3
 		GROUP BY a.id, a.code, a.name, a.account_type
-		HAVING COALESCE(SUM(jel.debit_amount), 0) <> 0
-		    OR COALESCE(SUM(jel.credit_amount), 0) <> 0
+		HAVING COALESCE(SUM(jel.base_debit), 0) <> 0
+		    OR COALESCE(SUM(jel.base_credit), 0) <> 0
 		ORDER BY a.code`,
 		qualifiedTable(schemaName, "journal_entries"),
 		qualifiedTable(schemaName, "journal_entry_lines"),

@@ -20,10 +20,12 @@ func usdPostingCommand(
 	fixture atomicPostingFixture,
 	sourceType, sourceID, digest string,
 ) pymesaccounting.PostingCommand {
+	correlationID := "correlation:fx:" + sourceID
 	return pymesaccounting.PostingCommand{
 		CommandID: uuid.NewString(), OrganizationID: fixture.orgID,
 		IdempotencyKey: "fx:" + sourceID, IdempotencyHash: strings.Repeat("f", 64),
-		CorrelationID: "correlation:fx:" + sourceID,
+		CorrelationID: correlationID,
+		Audit:         integrationAuditMetadata(correlationID),
 		SourceType:    sourceType, SourceID: sourceID, SourceVersion: 1,
 		SnapshotDigest: digest, EffectiveAt: time.Now().UTC(),
 		Description: "USD posting " + sourceID, ExchangeRate: "1250.123457",

@@ -57,6 +57,7 @@ func TestHeadlessBoundaryPersistsTenantJournalPeriodsAndOpenItems(t *testing.T) 
 		CommandID: uuid.NewString(), OrganizationID: organizationID, SourceType: "sales_invoice",
 		IdempotencyKey: "integration-sale-command", IdempotencyHash: strings.Repeat("1", 64),
 		CorrelationID: "correlation-integration-sale",
+		Audit:         integrationAuditMetadata("correlation-integration-sale"),
 		SourceID:      "sale-integration", SourceVersion: 1,
 		SnapshotDigest: strings.Repeat("a", 64), EffectiveAt: now, Description: "Integration sale",
 		Lines: []pymesaccounting.MoneyLine{
@@ -89,6 +90,7 @@ func TestHeadlessBoundaryPersistsTenantJournalPeriodsAndOpenItems(t *testing.T) 
 		CommandID: uuid.NewString(), OrganizationID: organizationID, SourceType: "payment",
 		IdempotencyKey: "integration-payment-command", IdempotencyHash: strings.Repeat("2", 64),
 		CorrelationID: "correlation-integration-payment",
+		Audit:         integrationAuditMetadata("correlation-integration-payment"),
 		SourceID:      "payment-integration", SourceVersion: 1,
 		SnapshotDigest: strings.Repeat("b", 64), EffectiveAt: now, Description: "Integration payment",
 		Lines: []pymesaccounting.MoneyLine{
@@ -136,6 +138,7 @@ func TestHeadlessBoundaryPersistsTenantJournalPeriodsAndOpenItems(t *testing.T) 
 	locked.IdempotencyKey = "integration-sale-locked"
 	locked.IdempotencyHash = strings.Repeat("7", 64)
 	locked.CorrelationID = "correlation-integration-sale-locked"
+	locked.Audit = integrationAuditMetadata(locked.CorrelationID)
 	if _, err := bridge.Post(ctx, locked); !errors.Is(err, pymesaccounting.ErrPeriodLocked) {
 		t.Fatalf("locked period accepted: %v", err)
 	}
@@ -153,6 +156,7 @@ func TestHeadlessBoundaryPersistsTenantJournalPeriodsAndOpenItems(t *testing.T) 
 		IdempotencyKey: "integration-journal-reversal", IdempotencyHash: strings.Repeat("5", 64),
 		SourceVersion: 1, SnapshotDigest: strings.Repeat("6", 64),
 		CorrelationID:          "correlation-integration-journal-reversal",
+		Audit:                  integrationAuditMetadata("correlation-integration-journal-reversal"),
 		OriginalJournalEntryID: saleResult.JournalEntryID, EffectiveAt: now, Reason: "integration reversal",
 	})
 	if err != nil || reversal.Status != "reversed" || reversal.JournalEntryID == "" {

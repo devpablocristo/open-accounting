@@ -240,12 +240,18 @@ func TestPymesAccountingCloudSQLGuardValidatesAdminRoles(t *testing.T) {
 		"pymes_v3_accounting_owner_prd",
 	); err == nil {
 		t.Fatal("cross-environment runtime role was accepted")
+	} else if !strings.Contains(err.Error(), "ACCOUNTING_DEPLOY_ENV") ||
+		strings.Contains(err.Error(), "PYMES_DEPLOY_ENV") {
+		t.Fatalf("runtime role error names the wrong environment variable: %v", err)
 	}
 	if err := guard.ValidateAdminRoles(
 		"pymes_v3_accounting_prd",
 		"pymes_v3_accounting_owner_stg",
 	); err == nil {
 		t.Fatal("cross-environment owner role was accepted")
+	} else if !strings.Contains(err.Error(), "ACCOUNTING_DEPLOY_ENV") ||
+		strings.Contains(err.Error(), "PYMES_DEPLOY_ENV") {
+		t.Fatalf("owner role error names the wrong environment variable: %v", err)
 	}
 }
 

@@ -48,6 +48,8 @@ func (s *BoundaryStore) ReverseAtomic(
 		command.SourceVersion < 1 ||
 		!validDigest(command.SnapshotDigest) ||
 		strings.TrimSpace(command.CorrelationID) == "" ||
+		!command.Audit.Valid() ||
+		command.Audit.CorrelationID != command.CorrelationID ||
 		command.EffectiveAt.IsZero() ||
 		strings.TrimSpace(command.Reason) == "" {
 		return core.PostingResult{}, errors.New("VALIDATION_ERROR")
@@ -58,22 +60,66 @@ func (s *BoundaryStore) ReverseAtomic(
 		return core.PostingResult{}, err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
+
+	const idempotencyOperation = "mutation:reversal"
+	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended($1, 0))`,
+		"pymes-v3:reversal-idempotency:"+command.OrganizationID+":"+command.IdempotencyKey); err != nil {
+		return core.PostingResult{}, err
+	}
+	storedHash, encodedReceipt, found, err := loadCommand(
+		ctx,
+		tx,
+		command.OrganizationID,
+		idempotencyOperation,
+		command.IdempotencyKey,
+	)
+	if err != nil {
+		return core.PostingResult{}, err
+	}
+	if found {
+		if storedHash != command.IdempotencyHash {
+			return core.PostingResult{}, core.ErrIdempotencyKeyReused
+		}
+		var result core.PostingResult
+		if err := json.Unmarshal(encodedReceipt, &result); err != nil {
+			return core.PostingResult{}, err
+		}
+		result.Status = "duplicate"
+		if err := s.saveCompletedAudit(
+			ctx,
+			tx,
+			command.OrganizationID,
+			command.CommandID,
+			command.Audit,
+			core.AuditActionReversalCompleted,
+			"journal_entry",
+			result.JournalEntryID,
+			"replayed",
+		); err != nil {
+			return core.PostingResult{}, err
+		}
+		if err := tx.Commit(ctx); err != nil {
+			return core.PostingResult{}, err
+		}
+		return result, nil
+	}
+
 	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended($1, 0))`,
 		"pymes-v3:reversal:"+tenant.TenantID+":"+command.OriginalJournalEntryID); err != nil {
 		return core.PostingResult{}, err
 	}
 
 	claims := qualifiedTable(tenant.SchemaName, "pymes_reversal_claims")
-	var storedCommandID, storedHash string
+	var storedCommandID, claimHash string
 	var storedResult []byte
 	err = tx.QueryRow(ctx, fmt.Sprintf(`
 		SELECT command_id::text, payload_hash, result
 		FROM %s
 		WHERE command_id=$1 OR original_journal_entry_id=$2`, claims),
 		command.CommandID, command.OriginalJournalEntryID).
-		Scan(&storedCommandID, &storedHash, &storedResult)
+		Scan(&storedCommandID, &claimHash, &storedResult)
 	if err == nil {
-		if storedCommandID != command.CommandID || storedHash != command.IdempotencyHash {
+		if storedCommandID != command.CommandID || claimHash != command.IdempotencyHash {
 			return core.PostingResult{}, core.ErrIdempotencyKeyReused
 		}
 		var result core.PostingResult
@@ -81,6 +127,19 @@ func (s *BoundaryStore) ReverseAtomic(
 			return core.PostingResult{}, err
 		}
 		result.Status = "duplicate"
+		if err := s.saveCompletedAudit(
+			ctx,
+			tx,
+			command.OrganizationID,
+			command.CommandID,
+			command.Audit,
+			core.AuditActionReversalCompleted,
+			"journal_entry",
+			result.JournalEntryID,
+			"replayed",
+		); err != nil {
+			return core.PostingResult{}, err
+		}
 		if err := tx.Commit(ctx); err != nil {
 			return core.PostingResult{}, err
 		}
@@ -198,6 +257,30 @@ func (s *BoundaryStore) ReverseAtomic(
 		command.CommandID, command.OriginalJournalEntryID, command.IdempotencyHash,
 		reversalID, encoded); err != nil {
 		return core.PostingResult{}, fmt.Errorf("insert reversal claim: %w", err)
+	}
+	if err := saveCommand(
+		ctx,
+		tx,
+		command.OrganizationID,
+		idempotencyOperation,
+		command.IdempotencyKey,
+		command.IdempotencyHash,
+		result,
+	); err != nil {
+		return core.PostingResult{}, fmt.Errorf("insert reversal idempotency receipt: %w", err)
+	}
+	if err := s.saveCompletedAudit(
+		ctx,
+		tx,
+		command.OrganizationID,
+		command.CommandID,
+		command.Audit,
+		core.AuditActionReversalCompleted,
+		"journal_entry",
+		result.JournalEntryID,
+		"succeeded",
+	); err != nil {
+		return core.PostingResult{}, err
 	}
 	if err := tx.Commit(ctx); err != nil {
 		return core.PostingResult{}, err

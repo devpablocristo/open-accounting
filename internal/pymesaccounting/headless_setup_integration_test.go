@@ -88,7 +88,8 @@ func provisionHeadlessOrganization(
 		INSERT INTO public.pymes_headless_schema_migrations(version)
 		VALUES ('001_headless_global'), ('002_headless_tenant_schema'),
 		       ('003_headless_provisioning_control'),
-		       ('004_verified_identity_metadata')
+		       ('004_verified_identity_metadata'),
+		       ('005_headless_reversal_integrity_reporting')
 		ON CONFLICT (version) DO NOTHING`); err != nil {
 		t.Fatalf("record headless test migrations: %v", err)
 	}
@@ -376,13 +377,18 @@ func TestPrivateAdminProvisioningReplaysAndIsolatesOrganizations(t *testing.T) {
 		}
 	}
 	var provisionSelect, provisionInsert, provisionUpdate, provisionDelete, commandUpdate bool
+	var migrationSelect, migrationInsert, migrationUpdate, migrationDelete bool
 	if err := pool.QueryRow(ctx, `
 		SELECT
 			has_table_privilege($1,'public.pymes_accounting_provision_commands','SELECT'),
 			has_table_privilege($1,'public.pymes_accounting_provision_commands','INSERT'),
 			has_table_privilege($1,'public.pymes_accounting_provision_commands','UPDATE'),
 			has_table_privilege($1,'public.pymes_accounting_provision_commands','DELETE'),
-			has_table_privilege($1,'public.pymes_accounting_commands','UPDATE')`,
+			has_table_privilege($1,'public.pymes_accounting_commands','UPDATE'),
+			has_table_privilege($1,'public.pymes_headless_schema_migrations','SELECT'),
+			has_table_privilege($1,'public.pymes_headless_schema_migrations','INSERT'),
+			has_table_privilege($1,'public.pymes_headless_schema_migrations','UPDATE'),
+			has_table_privilege($1,'public.pymes_headless_schema_migrations','DELETE')`,
 		runtimeRole,
 	).Scan(
 		&provisionSelect,
@@ -390,18 +396,397 @@ func TestPrivateAdminProvisioningReplaysAndIsolatesOrganizations(t *testing.T) {
 		&provisionUpdate,
 		&provisionDelete,
 		&commandUpdate,
+		&migrationSelect,
+		&migrationInsert,
+		&migrationUpdate,
+		&migrationDelete,
 	); err != nil {
 		t.Fatal(err)
 	}
-	if provisionSelect || provisionInsert || provisionUpdate || provisionDelete || commandUpdate {
+	if provisionSelect || provisionInsert || provisionUpdate || provisionDelete || commandUpdate ||
+		!migrationSelect || migrationInsert || migrationUpdate || migrationDelete {
 		t.Fatalf(
-			"runtime has control-plane privileges select=%v insert=%v update=%v delete=%v command_update=%v",
+			"runtime control privileges provision=(%v,%v,%v,%v) command_update=%v migration=(%v,%v,%v,%v)",
 			provisionSelect,
 			provisionInsert,
 			provisionUpdate,
 			provisionDelete,
 			commandUpdate,
+			migrationSelect,
+			migrationInsert,
+			migrationUpdate,
+			migrationDelete,
 		)
+	}
+}
+
+func TestHeadlessProvisioningAndUpgradeMigrationProvideIntegrityShape(t *testing.T) {
+	databaseURL := os.Getenv("ACCOUNTING_DATABASE_TEST_URL")
+	if databaseURL == "" {
+		databaseURL = os.Getenv("DATABASE_URL")
+	}
+	if databaseURL == "" {
+		t.Fatal("ACCOUNTING_DATABASE_TEST_URL or DATABASE_URL is required")
+	}
+	ctx := context.Background()
+	pool, err := pgxpool.New(ctx, databaseURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pool.Close()
+
+	suffix := strings.ReplaceAll(uuid.NewString(), "-", "")
+	_, _, tenant, _ := provisionHeadlessOrganization(
+		t,
+		ctx,
+		pool,
+		"org_integrity_shape_"+suffix,
+		"Integrity Shape Organization",
+	)
+
+	// The administrative provisioner creates new schemas directly at the final
+	// shape from migration 002.
+	assertHeadlessIntegrityShape(t, ctx, pool, tenant.SchemaName)
+
+	schema := pgx.Identifier{tenant.SchemaName}.Sanitize()
+	if _, err := pool.Exec(
+		ctx,
+		"DROP INDEX "+schema+".pymes_journal_entries_tenant_date_created_idx",
+	); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(
+		ctx,
+		"DROP INDEX "+schema+".pymes_journal_lines_tenant_entry_idx",
+	); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(
+		ctx,
+		"ALTER TABLE "+schema+".pymes_open_item_applications "+
+			"DROP COLUMN reversal_reason_hash",
+	); err != nil {
+		t.Fatal(err)
+	}
+
+	upgradeSQL, err := os.ReadFile(filepath.Join(
+		"..",
+		"..",
+		"migrations",
+		"pymes-accounting",
+		"005_headless_reversal_integrity_reporting.up.sql",
+	))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for attempt := 0; attempt < 2; attempt++ {
+		if _, err := pool.Exec(ctx, string(upgradeSQL)); err != nil {
+			t.Fatalf("apply repeatable headless integrity migration attempt %d: %v", attempt+1, err)
+		}
+	}
+	assertHeadlessIntegrityShape(t, ctx, pool, tenant.SchemaName)
+}
+
+func TestHeadlessReversalIntegrityMigrationRejectsUnverifiableHistoryAtomically(t *testing.T) {
+	databaseURL := os.Getenv("ACCOUNTING_DATABASE_TEST_URL")
+	if databaseURL == "" {
+		databaseURL = os.Getenv("DATABASE_URL")
+	}
+	if databaseURL == "" {
+		t.Fatal("ACCOUNTING_DATABASE_TEST_URL or DATABASE_URL is required")
+	}
+	ctx := context.Background()
+	pool, err := pgxpool.New(ctx, databaseURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(pool.Close)
+
+	suffix := strings.ReplaceAll(uuid.NewString(), "-", "")
+	organizationID := "org_invalid_reversal_history_" + suffix
+	_, _, tenant, _ := provisionHeadlessOrganization(
+		t,
+		ctx,
+		pool,
+		organizationID,
+		"Invalid Reversal History Organization",
+	)
+	schema := pgx.Identifier{tenant.SchemaName}.Sanitize()
+	t.Cleanup(func() {
+		cleanupContext := context.Background()
+		_, _ = pool.Exec(cleanupContext, "DROP SCHEMA IF EXISTS "+schema+" CASCADE")
+		_, _ = pool.Exec(cleanupContext, `
+			DELETE FROM public.pymes_accounting_audit_events WHERE organization_id=$1;
+			DELETE FROM public.pymes_accounting_provision_commands WHERE organization_id=$1;
+			DELETE FROM public.pymes_accounting_commands WHERE organization_id=$1;
+			DELETE FROM public.pymes_accounting_organizations WHERE organization_id=$1`,
+			organizationID,
+		)
+	})
+
+	entries := schema + ".journal_entries"
+	openItems := schema + ".pymes_open_items"
+	applications := schema + ".pymes_open_item_applications"
+	entryID := uuid.NewString()
+	debitOpenItemID := uuid.NewString()
+	creditOpenItemID := uuid.NewString()
+	applicationID := uuid.NewString()
+	applicationCommandID := uuid.NewString()
+	reversalCommandID := uuid.NewString()
+	if _, err := pool.Exec(ctx, "ALTER TABLE "+applications+" "+
+		"DROP CONSTRAINT pymes_application_reversal_reason_hash_check; "+
+		"ALTER TABLE "+applications+" DROP COLUMN reversal_reason_hash; "+
+		"DROP INDEX "+schema+".pymes_journal_entries_tenant_date_created_idx; "+
+		"DROP INDEX "+schema+".pymes_journal_lines_tenant_entry_idx"); err != nil {
+		t.Fatalf("prepare historical schema shape: %v", err)
+	}
+	if _, err := pool.Exec(ctx, "INSERT INTO "+entries+` (
+			id, tenant_id, entry_number, entry_date, description, status, created_by
+		) VALUES ($1, $2, $3, current_date, 'historical reversal fixture', 'POSTED', $4)`,
+		entryID,
+		tenant.TenantID,
+		"HIST-REV-"+suffix,
+		tenant.ActorID,
+	); err != nil {
+		t.Fatalf("prepare historical journal entry: %v", err)
+	}
+	if _, err := pool.Exec(ctx, "INSERT INTO "+openItems+` (
+			id, party_ref, kind, original_amount, remaining_amount, currency,
+			journal_entry_id, created_at
+		) VALUES
+			($1, 'party-debit', 'debit', 100, 50, 'ARS', $3, now()),
+			($2, 'party-credit', 'credit', 100, 50, 'ARS', $3, now())`,
+		debitOpenItemID,
+		creditOpenItemID,
+		entryID,
+	); err != nil {
+		t.Fatalf("prepare historical open items: %v", err)
+	}
+	if _, err := pool.Exec(ctx, "INSERT INTO "+applications+` (
+			id, command_id, debit_open_item_id, credit_open_item_id, amount,
+			currency, applied_at, reversal_command_id, reversed_at
+		) VALUES ($1, $2, $3, $4, 50, 'ARS', now(), $5, now())`,
+		applicationID,
+		applicationCommandID,
+		debitOpenItemID,
+		creditOpenItemID,
+		reversalCommandID,
+	); err != nil {
+		t.Fatalf("prepare unverifiable historical reversal: %v", err)
+	}
+
+	upgradeSQL, err := os.ReadFile(filepath.Join(
+		"..",
+		"..",
+		"migrations",
+		"pymes-accounting",
+		"005_headless_reversal_integrity_reporting.up.sql",
+	))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(ctx, string(upgradeSQL)); err == nil {
+		t.Fatal("migration accepted a reversed application without a reversal reason hash")
+	} else if !strings.Contains(
+		err.Error(),
+		"cannot enforce application reversal integrity in schema "+tenant.SchemaName,
+	) || !strings.Contains(err.Error(), "reversed application(s) have no reversal reason hash") {
+		t.Fatalf("migration error=%v", err)
+	}
+
+	var reasonHashColumns, reasonHashConstraints, journalIndexes, lineIndexes int
+	if err := pool.QueryRow(ctx, `
+		SELECT
+			(SELECT count(*) FROM information_schema.columns
+			 WHERE table_schema=$1
+			   AND table_name='pymes_open_item_applications'
+			   AND column_name='reversal_reason_hash'),
+			(SELECT count(*)
+			 FROM pg_constraint AS check_constraint
+			 JOIN pg_class AS relation ON relation.oid=check_constraint.conrelid
+			 JOIN pg_namespace AS namespace ON namespace.oid=relation.relnamespace
+			 WHERE namespace.nspname=$1
+			   AND relation.relname='pymes_open_item_applications'
+			   AND check_constraint.conname='pymes_application_reversal_reason_hash_check'),
+			(SELECT count(*) FROM pg_indexes
+			 WHERE schemaname=$1
+			   AND indexname='pymes_journal_entries_tenant_date_created_idx'),
+			(SELECT count(*) FROM pg_indexes
+			 WHERE schemaname=$1
+			   AND indexname='pymes_journal_lines_tenant_entry_idx')`,
+		tenant.SchemaName,
+	).Scan(
+		&reasonHashColumns,
+		&reasonHashConstraints,
+		&journalIndexes,
+		&lineIndexes,
+	); err != nil {
+		t.Fatal(err)
+	}
+	if reasonHashColumns != 0 || reasonHashConstraints != 0 || journalIndexes != 0 || lineIndexes != 0 {
+		t.Fatalf(
+			"failed migration changed schema: hash_columns=%d constraints=%d journal_indexes=%d line_indexes=%d",
+			reasonHashColumns,
+			reasonHashConstraints,
+			journalIndexes,
+			lineIndexes,
+		)
+	}
+
+	var persistedReversalCommandID string
+	if err := pool.QueryRow(
+		ctx,
+		"SELECT reversal_command_id::text FROM "+applications+" WHERE id=$1",
+		applicationID,
+	).Scan(&persistedReversalCommandID); err != nil {
+		t.Fatal(err)
+	}
+	if persistedReversalCommandID != reversalCommandID {
+		t.Fatalf(
+			"historical reversal command=%s want=%s",
+			persistedReversalCommandID,
+			reversalCommandID,
+		)
+	}
+}
+
+func TestBoundaryReadinessRequiresLatestHeadlessMigration(t *testing.T) {
+	databaseURL := os.Getenv("ACCOUNTING_DATABASE_TEST_URL")
+	if databaseURL == "" {
+		databaseURL = os.Getenv("DATABASE_URL")
+	}
+	if databaseURL == "" {
+		t.Fatal("ACCOUNTING_DATABASE_TEST_URL or DATABASE_URL is required")
+	}
+	ctx := context.Background()
+	pool, err := pgxpool.New(ctx, databaseURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(pool.Close)
+	store, _, _, _ := provisionHeadlessOrganization(
+		t,
+		ctx,
+		pool,
+		"org_readiness_"+strings.ReplaceAll(uuid.NewString(), "-", ""),
+		"Readiness Organization",
+	)
+	if err := store.Ping(ctx); err != nil {
+		t.Fatalf("fully migrated store is not ready: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `
+		DELETE FROM public.pymes_headless_schema_migrations
+		WHERE version='005_headless_reversal_integrity_reporting'`); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_, _ = pool.Exec(context.Background(), `
+			INSERT INTO public.pymes_headless_schema_migrations(version)
+			VALUES ('005_headless_reversal_integrity_reporting')
+			ON CONFLICT (version) DO NOTHING`)
+	})
+	if err := store.Ping(ctx); err == nil ||
+		!strings.Contains(err.Error(), "005_headless_reversal_integrity_reporting") {
+		t.Fatalf("readiness without 005 error=%v", err)
+	}
+	if _, err := pool.Exec(ctx, `
+		INSERT INTO public.pymes_headless_schema_migrations(version)
+		VALUES ('005_headless_reversal_integrity_reporting')
+		ON CONFLICT (version) DO NOTHING`); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Ping(ctx); err != nil {
+		t.Fatalf("restored migration did not restore readiness: %v", err)
+	}
+}
+
+func assertHeadlessIntegrityShape(
+	t *testing.T,
+	ctx context.Context,
+	pool *pgxpool.Pool,
+	schemaName string,
+) {
+	t.Helper()
+	var reasonHashColumnCount int
+	if err := pool.QueryRow(ctx, `
+		SELECT count(*)
+		FROM information_schema.columns
+		WHERE table_schema=$1
+		  AND table_name='pymes_open_item_applications'
+		  AND column_name='reversal_reason_hash'
+		  AND data_type='character'
+		  AND character_maximum_length=64`,
+		schemaName,
+	).Scan(&reasonHashColumnCount); err != nil {
+		t.Fatal(err)
+	}
+	if reasonHashColumnCount != 1 {
+		t.Fatalf("schema=%s reversal_reason_hash columns=%d", schemaName, reasonHashColumnCount)
+	}
+	var reasonHashConstraintCount int
+	var reasonHashConstraintDefinition string
+	if err := pool.QueryRow(ctx, `
+		SELECT count(*), min(pg_get_constraintdef(check_constraint.oid))
+		FROM pg_constraint AS check_constraint
+		JOIN pg_class AS relation ON relation.oid=check_constraint.conrelid
+		JOIN pg_namespace AS namespace ON namespace.oid=relation.relnamespace
+		WHERE namespace.nspname=$1
+		  AND relation.relname='pymes_open_item_applications'
+		  AND check_constraint.conname='pymes_application_reversal_reason_hash_check'`,
+		schemaName,
+	).Scan(&reasonHashConstraintCount, &reasonHashConstraintDefinition); err != nil {
+		t.Fatal(err)
+	}
+	if reasonHashConstraintCount != 1 {
+		t.Fatalf(
+			"schema=%s reversal reason hash constraints=%d",
+			schemaName,
+			reasonHashConstraintCount,
+		)
+	}
+	for _, fragment := range []string{
+		"reversal_command_id IS NULL",
+		"reversed_at IS NULL",
+		"reversal_reason_hash IS NULL",
+		"reversal_command_id IS NOT NULL",
+		"reversed_at IS NOT NULL",
+		"reversal_reason_hash IS NOT NULL",
+		"^[0-9a-f]{64}$",
+	} {
+		if !strings.Contains(reasonHashConstraintDefinition, fragment) {
+			t.Fatalf(
+				"schema=%s reversal reason constraint=%q missing %q",
+				schemaName,
+				reasonHashConstraintDefinition,
+				fragment,
+			)
+		}
+	}
+
+	indexes := map[string]string{
+		"pymes_journal_entries_tenant_date_created_idx": "(tenant_id, entry_date DESC, created_at DESC, id DESC)",
+		"pymes_journal_lines_tenant_entry_idx":          "(tenant_id, journal_entry_id)",
+	}
+	for indexName, columns := range indexes {
+		var definition string
+		if err := pool.QueryRow(ctx, `
+			SELECT indexdef
+			FROM pg_indexes
+			WHERE schemaname=$1 AND indexname=$2`,
+			schemaName,
+			indexName,
+		).Scan(&definition); err != nil {
+			t.Fatalf("schema=%s index=%s: %v", schemaName, indexName, err)
+		}
+		if !strings.Contains(definition, columns) {
+			t.Fatalf(
+				"schema=%s index=%s definition=%q want columns %q",
+				schemaName,
+				indexName,
+				definition,
+				columns,
+			)
+		}
 	}
 }
 

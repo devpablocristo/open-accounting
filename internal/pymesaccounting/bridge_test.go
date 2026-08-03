@@ -20,25 +20,47 @@ type resolver struct {
 func (r resolver) Resolve(_ context.Context, _ string) (Tenant, error) { return r.tenant, r.err }
 
 type ledger struct {
-	accounts []Account
-	entries  []JournalEntry
+	accounts     []Account
+	entries      []JournalEntry
+	pageRequests []JournalEntryPageRequest
 }
 
 func (l *ledger) ListAccounts(context.Context, string, string, bool) ([]Account, error) {
 	return l.accounts, nil
 }
-func (l *ledger) ListJournalEntries(context.Context, string, string, int) ([]JournalEntry, error) {
-	return append([]JournalEntry(nil), l.entries...), nil
+func (l *ledger) ListJournalEntries(
+	_ context.Context,
+	_ string,
+	_ string,
+	page JournalEntryPageRequest,
+) ([]JournalEntry, error) {
+	l.pageRequests = append(l.pageRequests, page)
+	start := 0
+	if page.After != nil {
+		for index := range l.entries {
+			if l.entries[index].ID == page.After.ID {
+				start = index + 1
+				break
+			}
+		}
+	}
+	entries := append([]JournalEntry(nil), l.entries[start:]...)
+	if page.Limit > 0 && len(entries) > page.Limit {
+		entries = entries[:page.Limit]
+	}
+	return entries, nil
 }
 func (l *ledger) GetTrialBalance(context.Context, string, string, time.Time) ([]AccountBalance, error) {
 	return nil, nil
 }
 
 func testCommand() PostingCommand {
+	correlationID := "correlation-command-1"
 	return PostingCommand{
 		CommandID: "command-1", OrganizationID: "org_a",
 		IdempotencyKey: "posting-command-0001", IdempotencyHash: strings.Repeat("f", 64),
-		CorrelationID: "correlation-command-1",
+		CorrelationID: correlationID,
+		Audit:         testAuditMetadata(correlationID),
 		SourceType:    "sales_invoice", SourceID: "sale_a", SourceVersion: 1,
 		SnapshotDigest: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
 		EffectiveAt:    time.Date(2026, 7, 31, 0, 0, 0, 0, time.UTC),
@@ -49,6 +71,14 @@ func testCommand() PostingCommand {
 		},
 	}
 }
+
+func testAuditMetadata(correlationID string) AuditMetadata {
+	return AuditMetadata{
+		ActorRef: "actor:test", WorkloadRef: "worker:test",
+		RequestID: "request:test", CorrelationID: correlationID,
+		TokenID: "token:test",
+	}
+}
 func testLedger() *ledger {
 	return &ledger{accounts: []Account{
 		{ID: "cash", Code: "1100", Name: "Cash", AccountType: AccountTypeAsset, IsActive: true},
@@ -57,14 +87,23 @@ func testLedger() *ledger {
 }
 
 type boundary struct {
-	commands map[string]json.RawMessage
-	hashes   map[string]string
-	periods  []Period
-	items    []OpenItem
-	postings map[string]storedPosting
-	posts    int
-	postErr  error
-	audits   []AuditRecord
+	commands                   map[string]json.RawMessage
+	hashes                     map[string]string
+	periods                    []Period
+	items                      []OpenItem
+	postings                   map[string]storedPosting
+	applicationResults         map[string]OpenItemApplication
+	applicationReversalResults map[string]OpenItemApplication
+	posts                      int
+	postErr                    error
+	audits                     []AuditRecord
+	auditCalls                 []string
+	auditFailures              map[string]int
+	reversals                  int
+	applications               int
+	applicationReversals       int
+	periodCreateReplayed       bool
+	periodTransitionReplayed   bool
 }
 
 type storedPosting struct {
@@ -74,9 +113,12 @@ type storedPosting struct {
 
 func newBoundary() *boundary {
 	return &boundary{
-		commands: map[string]json.RawMessage{},
-		hashes:   map[string]string{},
-		postings: map[string]storedPosting{},
+		commands:                   map[string]json.RawMessage{},
+		hashes:                     map[string]string{},
+		postings:                   map[string]storedPosting{},
+		applicationResults:         map[string]OpenItemApplication{},
+		applicationReversalResults: map[string]OpenItemApplication{},
+		auditFailures:              map[string]int{},
 	}
 }
 func (*boundary) Ping(context.Context) error { return nil }
@@ -115,13 +157,103 @@ func (b *boundary) TransitionPeriod(_ context.Context, _ Tenant, id, target stri
 func (*boundary) ApplyOpenItems(_ context.Context, _ Tenant, commandID, debitID, creditID string, amount decimal.Decimal, currency string, appliedAt time.Time) (OpenItemApplication, error) {
 	return OpenItemApplication{ID: "application-1", CommandID: commandID, DebitOpenItemID: debitID, CreditOpenItemID: creditID, Amount: amount, Currency: currency, AppliedAt: appliedAt}, nil
 }
-func (*boundary) ReverseOpenItemApplication(_ context.Context, _ Tenant, commandID, applicationID string, reversedAt time.Time) (OpenItemApplication, error) {
+func (*boundary) ReverseOpenItemApplication(
+	_ context.Context,
+	_ Tenant,
+	commandID, applicationID string,
+	reversedAt time.Time,
+	_ string,
+) (OpenItemApplication, error) {
 	return OpenItemApplication{ID: applicationID, CommandID: commandID, ReversedAt: &reversedAt}, nil
+}
+func (b *boundary) CreatePeriodAtomic(
+	ctx context.Context,
+	tenant Tenant,
+	metadata BoundaryCommandMetadata,
+	start, end time.Time,
+) (Period, bool, error) {
+	result, err := b.CreatePeriod(ctx, tenant, start, end)
+	if err != nil {
+		return Period{}, false, err
+	}
+	if err := b.SaveCommand(
+		ctx, metadata.OrganizationID, "create_period",
+		metadata.IdempotencyKey, metadata.PayloadHash, result,
+	); err != nil {
+		return Period{}, false, err
+	}
+	return result, b.periodCreateReplayed, nil
+}
+func (b *boundary) TransitionPeriodAtomic(
+	ctx context.Context,
+	tenant Tenant,
+	metadata BoundaryCommandMetadata,
+	periodID, target string,
+) (Period, bool, error) {
+	result, err := b.TransitionPeriod(ctx, tenant, periodID, target)
+	if err != nil {
+		return Period{}, false, err
+	}
+	if err := b.SaveCommand(
+		ctx, metadata.OrganizationID, "transition_period:"+periodID,
+		metadata.IdempotencyKey, metadata.PayloadHash, result,
+	); err != nil {
+		return Period{}, false, err
+	}
+	return result, b.periodTransitionReplayed, nil
+}
+func (b *boundary) ApplyOpenItemsAtomic(
+	ctx context.Context,
+	tenant Tenant,
+	command ApplicationCommand,
+	amount decimal.Decimal,
+) (OpenItemApplication, bool, error) {
+	if result, ok := b.applicationResults[command.CommandID]; ok {
+		return result, true, nil
+	}
+	result, err := b.ApplyOpenItems(
+		ctx, tenant, command.CommandID, command.DebitOpenItemID,
+		command.CreditOpenItemID, amount, command.Currency, command.AppliedAt,
+	)
+	if err == nil {
+		b.applications++
+		b.applicationResults[command.CommandID] = result
+	}
+	return result, false, err
+}
+func (b *boundary) ReverseOpenItemApplicationAtomic(
+	ctx context.Context,
+	tenant Tenant,
+	command ApplicationReversalCommand,
+) (OpenItemApplication, bool, error) {
+	if result, ok := b.applicationReversalResults[command.CommandID]; ok {
+		return result, true, nil
+	}
+	result, err := b.ReverseOpenItemApplication(
+		ctx, tenant, command.CommandID, command.ApplicationID, command.ReversedAt, command.Reason,
+	)
+	if err == nil {
+		b.applicationReversals++
+		b.applicationReversalResults[command.CommandID] = result
+	}
+	return result, false, err
 }
 func (*boundary) Aging(context.Context, Tenant, string, time.Time) (map[string]any, error) {
 	return map[string]any{"items": []any{}}, nil
 }
 func (b *boundary) RecordAudit(_ context.Context, record AuditRecord) error {
+	b.auditCalls = append(b.auditCalls, record.Action)
+	if b.auditFailures[record.Action] > 0 {
+		b.auditFailures[record.Action]--
+		return errors.New("injected accounting audit failure")
+	}
+	for _, existing := range b.audits {
+		if existing.OrganizationID == record.OrganizationID &&
+			existing.Action == record.Action &&
+			existing.CommandID == record.CommandID {
+			return nil
+		}
+	}
 	b.audits = append(b.audits, record)
 	return nil
 }
@@ -184,6 +316,7 @@ func (b *boundary) ReverseAtomic(
 	if b.postErr != nil {
 		return PostingResult{}, b.postErr
 	}
+	b.reversals++
 	return PostingResult{
 		JournalEntryID: PostingSourceUUID(
 			"reversal",
@@ -241,6 +374,7 @@ func TestPostAndReverseFailClosedWithoutAtomicAdapters(t *testing.T) {
 		EffectiveAt:            time.Now().UTC(),
 		Reason:                 "correction",
 		CorrelationID:          "correlation-reversal-1",
+		Audit:                  testAuditMetadata("correlation-reversal-1"),
 	})
 	if err == nil ||
 		!strings.Contains(err.Error(), "atomic reversal adapter not configured") {
@@ -252,7 +386,7 @@ func TestPostRejectsUnprovisionedOrganizationAndLockedPeriod(t *testing.T) {
 	command := testCommand()
 	ledger := testLedger()
 	state := newBoundary()
-	_, err := NewBridge(resolver{err: errors.New("missing")}, ledger, state).Post(context.Background(), command)
+	_, err := NewBridge(resolver{err: ErrOrganizationNotProvisioned}, ledger, state).Post(context.Background(), command)
 	if !errors.Is(err, ErrOrganizationNotProvisioned) {
 		t.Fatalf("got %v", err)
 	}
@@ -264,6 +398,21 @@ func TestPostRejectsUnprovisionedOrganizationAndLockedPeriod(t *testing.T) {
 	).Post(context.Background(), command)
 	if !errors.Is(err, ErrPeriodLocked) {
 		t.Fatalf("got %v", err)
+	}
+}
+
+func TestBridgeDoesNotCollapseResolverFailureToOrganizationAbsence(t *testing.T) {
+	databaseFailure := errors.New("database unavailable")
+	_, err := NewBridge(
+		resolver{err: databaseFailure},
+		testLedger(),
+		newBoundary(),
+	).Post(context.Background(), testCommand())
+	if !errors.Is(err, databaseFailure) {
+		t.Fatalf("resolver error=%v want=%v", err, databaseFailure)
+	}
+	if errors.Is(err, ErrOrganizationNotProvisioned) {
+		t.Fatalf("resolver error was collapsed to ORG_NOT_PROVISIONED: %v", err)
 	}
 }
 
@@ -394,5 +543,43 @@ func TestPeriodsApplicationsReportsAndCommandReceipts(t *testing.T) {
 	}
 	if _, err := bridge.ReplayCommand(context.Background(), "org_a", "posting", "a-long-idempotency-key", "hash-b", &replay); !errors.Is(err, ErrIdempotencyKeyReused) {
 		t.Fatalf("got %v", err)
+	}
+}
+
+func TestGeneralLedgerReportDefaultsToBoundedPage(t *testing.T) {
+	asOf := time.Date(2032, time.June, 30, 0, 0, 0, 0, time.UTC)
+	ledger := testLedger()
+	for index := 0; index < defaultGeneralLedgerPageSize+1; index++ {
+		ledger.entries = append(ledger.entries, JournalEntry{
+			ID:        "00000000-0000-0000-0000-000000000001",
+			EntryDate: asOf,
+			CreatedAt: asOf.Add(time.Duration(index+1) * time.Microsecond),
+		})
+	}
+	bridge := NewBridge(
+		resolver{tenant: Tenant{SchemaName: "tenant_a", TenantID: "a"}},
+		ledger,
+		newBoundary(),
+	)
+	reportValue, err := bridge.Report(context.Background(), "org_a", "general_ledger", asOf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	report, ok := reportValue.(GeneralLedgerPage)
+	if !ok {
+		t.Fatalf("report type=%T", reportValue)
+	}
+	if len(report.Entries) != defaultGeneralLedgerPageSize || !report.HasMore ||
+		report.NextCursor == "" {
+		t.Fatalf(
+			"entries=%d has_more=%v next_cursor=%q",
+			len(report.Entries),
+			report.HasMore,
+			report.NextCursor,
+		)
+	}
+	if len(ledger.pageRequests) != 1 ||
+		ledger.pageRequests[0].Limit != defaultGeneralLedgerPageSize+1 {
+		t.Fatalf("page requests=%+v", ledger.pageRequests)
 	}
 }

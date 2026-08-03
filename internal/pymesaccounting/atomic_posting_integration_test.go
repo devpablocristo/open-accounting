@@ -84,11 +84,13 @@ func newAtomicPostingFixture(t *testing.T) atomicPostingFixture {
 }
 
 func (f atomicPostingFixture) command(sourceType, sourceID string, at time.Time) pymesaccounting.PostingCommand {
+	correlationID := "correlation:" + sourceType + ":" + sourceID
 	return pymesaccounting.PostingCommand{
 		CommandID: uuid.NewString(), OrganizationID: f.orgID,
 		IdempotencyKey:  "atomic:" + sourceType + ":" + sourceID,
 		IdempotencyHash: strings.Repeat("f", 64),
-		CorrelationID:   "correlation:" + sourceType + ":" + sourceID,
+		CorrelationID:   correlationID,
+		Audit:           integrationAuditMetadata(correlationID),
 		SourceType:      sourceType, SourceID: sourceID, SourceVersion: 1,
 		SnapshotDigest: strings.Repeat("c", 64), EffectiveAt: at.UTC(),
 		Description: "Atomic integration posting",
@@ -96,6 +98,14 @@ func (f atomicPostingFixture) command(sourceType, sourceID string, at time.Time)
 			{AccountCode: "1200", Debit: "121.00", Credit: "0", Currency: "ARS", OpenItem: true, PartyRef: "party-atomic"},
 			{AccountCode: "4100", Debit: "0", Credit: "121.00", Currency: "ARS"},
 		},
+	}
+}
+
+func integrationAuditMetadata(correlationID string) pymesaccounting.AuditMetadata {
+	return pymesaccounting.AuditMetadata{
+		ActorRef: "actor:integration", WorkloadRef: "worker:integration",
+		RequestID: "request:integration", CorrelationID: correlationID,
+		TokenID: "token:integration",
 	}
 }
 
@@ -182,6 +192,7 @@ func TestPostingCommandIsAtomicAndConcurrentRetriesConverge(t *testing.T) {
 	otherContext.IdempotencyKey = "atomic:purchase_invoice:" + otherContext.SourceID
 	otherContext.IdempotencyHash = strings.Repeat("d", 64)
 	otherContext.CorrelationID = "correlation:purchase_invoice:" + otherContext.SourceID
+	otherContext.Audit = integrationAuditMetadata(otherContext.CorrelationID)
 	distinct, err := fixture.bridge.Post(fixture.ctx, otherContext)
 	if err != nil {
 		t.Fatal(err)
@@ -229,6 +240,7 @@ func TestConcurrentHTTPRetriesReturnOneCanonicalEvent(t *testing.T) {
 	))
 	defer server.Close()
 
+	commandID := uuid.NewString()
 	body := fmt.Sprintf(`{
 		"command_id":"%s",
 		"organization_id":"%s",
@@ -243,7 +255,7 @@ func TestConcurrentHTTPRetriesReturnOneCanonicalEvent(t *testing.T) {
 			{"account_code":"1200","debit":"121.00","credit":"0","currency":"ARS","open_item":true,"party_ref":"party-http"},
 			{"account_code":"4100","debit":"0","credit":"121.00","currency":"ARS"}
 		]
-	}`, uuid.NewString(), fixture.orgID, strings.Repeat("d", 64), strings.Repeat("d", 64), time.Now().UTC().Format(time.RFC3339Nano))
+	}`, commandID, fixture.orgID, strings.Repeat("d", 64), strings.Repeat("d", 64), time.Now().UTC().Format(time.RFC3339Nano))
 
 	type response struct {
 		status int
@@ -314,6 +326,41 @@ func TestConcurrentHTTPRetriesReturnOneCanonicalEvent(t *testing.T) {
 	}
 	if created != 1 || replayed != workers-1 || eventID == "" || journalEntryID == "" {
 		t.Fatalf("created=%d replayed=%d event=%q journal=%q", created, replayed, eventID, journalEntryID)
+	}
+	var actorRef, workloadRef, requestID, correlationID, tokenID, resourceID string
+	if err := fixture.pool.QueryRow(fixture.ctx, `
+		SELECT actor_ref, workload_ref, request_id, correlation_id, token_id,
+		       resource_id
+		FROM public.pymes_accounting_audit_events
+		WHERE organization_id=$1 AND action='posting.completed'
+		  AND command_id=$2`,
+		fixture.orgID,
+		commandID,
+	).Scan(
+		&actorRef,
+		&workloadRef,
+		&requestID,
+		&correlationID,
+		&tokenID,
+		&resourceID,
+	); err != nil {
+		t.Fatal(err)
+	}
+	if actorRef != "worker:integration" ||
+		workloadRef != "worker:integration" ||
+		requestID != "request-integration" ||
+		correlationID != "correlation-http-concurrent" ||
+		tokenID != "token-integration" ||
+		resourceID != journalEntryID {
+		t.Fatalf(
+			"completed audit actor=%q workload=%q request=%q correlation=%q token=%q resource=%q",
+			actorRef,
+			workloadRef,
+			requestID,
+			correlationID,
+			tokenID,
+			resourceID,
+		)
 	}
 }
 
@@ -405,6 +452,7 @@ func TestHeadlessChartPostsPurchaseWithVATReceivable(t *testing.T) {
 		IdempotencyKey:  "purchase-vat-receivable-command",
 		IdempotencyHash: strings.Repeat("8", 64),
 		CorrelationID:   "correlation-purchase-vat-receivable",
+		Audit:           integrationAuditMetadata("correlation-purchase-vat-receivable"),
 		SourceType:      "purchase_invoice", SourceID: "purchase-vat-receivable",
 		SourceVersion: 1, SnapshotDigest: strings.Repeat("9", 64),
 		EffectiveAt: time.Now().UTC(), Description: "Purchase with VAT credit",

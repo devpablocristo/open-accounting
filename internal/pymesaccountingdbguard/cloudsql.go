@@ -25,6 +25,7 @@ const (
 // database, socket and role boundary.
 type PymesAccountingCloudSQLGuard struct {
 	enabled             bool
+	deploymentEnvName   string
 	expectedDatabase    string
 	expectedSessionUser string
 	expectedCurrentUser string
@@ -43,14 +44,20 @@ func NewPymesAccountingCloudSQLGuard(
 	if environment == "" {
 		return PymesAccountingCloudSQLGuard{}, nil
 	}
+	deploymentEnvName, err := accountingDeploymentEnvironmentName(access)
+	if err != nil {
+		return PymesAccountingCloudSQLGuard{}, err
+	}
 	if environment != "stg" && environment != "prd" {
-		return PymesAccountingCloudSQLGuard{}, errors.New(
-			"deployment environment must be empty, stg, or prd",
+		return PymesAccountingCloudSQLGuard{}, fmt.Errorf(
+			"%s must be empty, stg, or prd",
+			deploymentEnvName,
 		)
 	}
 
 	guard := PymesAccountingCloudSQLGuard{
 		enabled:             true,
+		deploymentEnvName:   deploymentEnvName,
 		expectedDatabase:    "pymes_v3_accounting_" + environment,
 		expectedCurrentUser: "pymes_v3_accounting_owner_" + environment,
 		expectedRuntimeRole: "pymes_v3_accounting_" + environment,
@@ -60,16 +67,25 @@ func NewPymesAccountingCloudSQLGuard(
 		guard.expectedSessionUser = "pymes_v3_accounting_migrate_" + environment
 	case PymesAccountingAdminAccess:
 		guard.expectedSessionUser = "pymes_v3_accounting_admin_" + environment
-	default:
-		return PymesAccountingCloudSQLGuard{}, errors.New(
-			"unsupported Pymes accounting database access",
-		)
 	}
 
 	if err := guard.validateURL(databaseURL); err != nil {
 		return PymesAccountingCloudSQLGuard{}, err
 	}
 	return guard, nil
+}
+
+func accountingDeploymentEnvironmentName(
+	access PymesAccountingAccess,
+) (string, error) {
+	switch access {
+	case PymesAccountingMigrateAccess:
+		return "PYMES_DEPLOY_ENV", nil
+	case PymesAccountingAdminAccess:
+		return "ACCOUNTING_DEPLOY_ENV", nil
+	default:
+		return "", errors.New("unsupported Pymes accounting database access")
+	}
 }
 
 func (g PymesAccountingCloudSQLGuard) validateURL(databaseURL string) error {
@@ -128,10 +144,16 @@ func (g PymesAccountingCloudSQLGuard) ValidateAdminRoles(
 		return nil
 	}
 	if runtimeRole != g.expectedRuntimeRole {
-		return errors.New("ACCOUNTING_RUNTIME_ROLE does not match PYMES_DEPLOY_ENV")
+		return fmt.Errorf(
+			"ACCOUNTING_RUNTIME_ROLE does not match %s",
+			g.deploymentEnvName,
+		)
 	}
 	if ownerRole != g.expectedCurrentUser {
-		return errors.New("ACCOUNTING_OWNER_ROLE does not match PYMES_DEPLOY_ENV")
+		return fmt.Errorf(
+			"ACCOUNTING_OWNER_ROLE does not match %s",
+			g.deploymentEnvName,
+		)
 	}
 	return nil
 }

@@ -16,6 +16,7 @@ func postingValidationCommand() PostingCommand {
 		IdempotencyKey:  "posting-validation-0001",
 		IdempotencyHash: strings.Repeat("f", 64),
 		CorrelationID:   "correlation-validation-1",
+		Audit:           testAuditMetadata("correlation-validation-1"),
 		SourceType:      "sales_invoice",
 		SourceID:        "sale_fx",
 		SourceVersion:   1,
