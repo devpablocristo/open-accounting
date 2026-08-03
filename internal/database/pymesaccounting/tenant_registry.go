@@ -3,6 +3,7 @@ package pymesaccountingdb
 import (
 	"context"
 	"errors"
+	"fmt"
 
 	core "github.com/HMB-research/open-accounting/internal/pymesaccounting/core"
 	"github.com/google/uuid"
@@ -32,7 +33,7 @@ func NewTenantRegistry(pool *pgxpool.Pool) *TenantRegistry {
 func (r *TenantRegistry) Resolve(ctx context.Context, organizationID string) (Tenant, error) {
 	tenantID, schemaName, _, active, err := r.lookup(ctx, organizationID)
 	if err != nil {
-		return Tenant{}, ErrOrganizationNotProvisioned
+		return Tenant{}, err
 	}
 	if !active {
 		return Tenant{}, ErrOrganizationNotProvisioned
@@ -42,7 +43,10 @@ func (r *TenantRegistry) Resolve(ctx context.Context, organizationID string) (Te
 
 func (r *TenantRegistry) lookup(ctx context.Context, organizationID string) (tenantID, schemaName, displayName string, active bool, err error) {
 	if r == nil || r.pool == nil {
-		return "", "", "", false, ErrOrganizationNotProvisioned
+		return "", "", "", false, fmt.Errorf(
+			"%w: accounting tenant registry not configured",
+			core.ErrServiceUnavailable,
+		)
 	}
 	err = r.pool.QueryRow(ctx, `
 		SELECT tenant_id::text, schema_name, display_name, is_active
@@ -50,6 +54,12 @@ func (r *TenantRegistry) lookup(ctx context.Context, organizationID string) (ten
 		WHERE organization_id = $1`, organizationID).Scan(&tenantID, &schemaName, &displayName, &active)
 	if errors.Is(err, pgx.ErrNoRows) {
 		err = ErrOrganizationNotProvisioned
+	} else if err != nil {
+		err = fmt.Errorf(
+			"%w: resolve accounting organization: %w",
+			core.ErrServiceUnavailable,
+			err,
+		)
 	}
 	return
 }

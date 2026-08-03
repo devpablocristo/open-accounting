@@ -76,7 +76,10 @@ func LoadTenantSchemaMigration(path string) ([]byte, error) {
 		return nil, fmt.Errorf("read headless tenant schema migration: %w", err)
 	}
 	if !strings.Contains(string(value), "pymes_reversal_claims") ||
-		!strings.Contains(string(value), "pymes_posting_claims") {
+		!strings.Contains(string(value), "pymes_posting_claims") ||
+		!strings.Contains(string(value), "reversal_reason_hash") ||
+		!strings.Contains(string(value), "pymes_journal_entries_tenant_date_created_idx") ||
+		!strings.Contains(string(value), "pymes_journal_lines_tenant_entry_idx") {
 		return nil, errors.New("headless tenant schema migration is incomplete")
 	}
 	return value, nil
@@ -440,9 +443,11 @@ func (p *Provisioner) grantGlobalRuntime(ctx context.Context, tx pgx.Tx) error {
 		"REVOKE CREATE ON SCHEMA public FROM " + role,
 		"REVOKE ALL PRIVILEGES ON public.pymes_accounting_organizations, " +
 			"public.pymes_accounting_commands, public.pymes_accounting_audit_events, " +
-			"public.pymes_accounting_provision_commands FROM " + role,
+			"public.pymes_accounting_provision_commands, " +
+			"public.pymes_headless_schema_migrations FROM " + role,
 		"GRANT USAGE ON SCHEMA public TO " + role,
 		"GRANT SELECT ON public.pymes_accounting_organizations TO " + role,
+		"GRANT SELECT ON public.pymes_headless_schema_migrations TO " + role,
 		"GRANT SELECT, INSERT ON public.pymes_accounting_commands TO " + role,
 		"GRANT SELECT, INSERT ON public.pymes_accounting_audit_events TO " + role,
 	}

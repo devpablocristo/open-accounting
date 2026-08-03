@@ -46,7 +46,9 @@ func (s *BoundaryStore) PostAtomic(ctx context.Context, tenant Tenant, command c
 	}
 	idempotencyKey := strings.TrimSpace(command.IdempotencyKey)
 	idempotencyHash := strings.TrimSpace(command.IdempotencyHash)
-	if idempotencyKey == "" || len(idempotencyHash) != 64 {
+	if idempotencyKey == "" || len(idempotencyHash) != 64 ||
+		!command.Audit.Valid() ||
+		command.Audit.CorrelationID != command.CorrelationID {
 		return core.PostingResult{}, errors.New("VALIDATION_ERROR")
 	}
 
@@ -67,6 +69,19 @@ func (s *BoundaryStore) PostAtomic(ctx context.Context, tenant Tenant, command c
 		return core.PostingResult{}, err
 	} else if found {
 		result.Status = "duplicate"
+		if err := s.saveCompletedAudit(
+			ctx,
+			tx,
+			command.OrganizationID,
+			command.CommandID,
+			command.Audit,
+			core.AuditActionPostingCompleted,
+			"journal_entry",
+			result.JournalEntryID,
+			"replayed",
+		); err != nil {
+			return core.PostingResult{}, err
+		}
 		if err := tx.Commit(ctx); err != nil {
 			return core.PostingResult{}, err
 		}
@@ -87,6 +102,19 @@ func (s *BoundaryStore) PostAtomic(ctx context.Context, tenant Tenant, command c
 		if err := insertPostingIdempotency(ctx, tx, tenant, idempotencyKey, idempotencyHash, result); err != nil {
 			return core.PostingResult{}, err
 		}
+		if err := s.saveCompletedAudit(
+			ctx,
+			tx,
+			command.OrganizationID,
+			command.CommandID,
+			command.Audit,
+			core.AuditActionPostingCompleted,
+			"journal_entry",
+			result.JournalEntryID,
+			"replayed",
+		); err != nil {
+			return core.PostingResult{}, err
+		}
 		if err := tx.Commit(ctx); err != nil {
 			return core.PostingResult{}, err
 		}
@@ -100,6 +128,19 @@ func (s *BoundaryStore) PostAtomic(ctx context.Context, tenant Tenant, command c
 		return core.PostingResult{}, err
 	} else if found {
 		if err := insertPostingIdempotency(ctx, tx, tenant, idempotencyKey, idempotencyHash, result); err != nil {
+			return core.PostingResult{}, err
+		}
+		if err := s.saveCompletedAudit(
+			ctx,
+			tx,
+			command.OrganizationID,
+			command.CommandID,
+			command.Audit,
+			core.AuditActionPostingCompleted,
+			"journal_entry",
+			result.JournalEntryID,
+			"replayed",
+		); err != nil {
 			return core.PostingResult{}, err
 		}
 		if err := tx.Commit(ctx); err != nil {
@@ -188,6 +229,19 @@ func (s *BoundaryStore) PostAtomic(ctx context.Context, tenant Tenant, command c
 		return core.PostingResult{}, err
 	}
 	if err := insertPostingIdempotency(ctx, tx, tenant, idempotencyKey, idempotencyHash, result); err != nil {
+		return core.PostingResult{}, err
+	}
+	if err := s.saveCompletedAudit(
+		ctx,
+		tx,
+		command.OrganizationID,
+		command.CommandID,
+		command.Audit,
+		core.AuditActionPostingCompleted,
+		"journal_entry",
+		result.JournalEntryID,
+		"succeeded",
+	); err != nil {
 		return core.PostingResult{}, err
 	}
 	if err := tx.Commit(ctx); err != nil {

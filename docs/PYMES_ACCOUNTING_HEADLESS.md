@@ -99,6 +99,11 @@ identifiers.
 
 `pymes-accounting-admin`:
 
+- `ACCOUNTING_DEPLOY_ENV` (empty locally; exactly `stg` or `prd` in Cloud
+  Run). This selects and fail-closes the expected accounting database,
+  `pymes_v3_accounting_admin_<env>` session role,
+  `pymes_v3_accounting_owner_<env>` effective owner and
+  `pymes_v3_accounting_<env>` runtime grant target.
 - `ACCOUNTING_ADMIN_OPERATION=serve` (already the admin image default)
 - `ACCOUNTING_ADMIN_DATABASE_URL` (admin/migrator credential)
 - `ACCOUNTING_RUNTIME_ROLE`
@@ -117,6 +122,33 @@ identifiers.
 - `PYMES_INTERNAL_JWKS_JSON`
 - `PYMES_ENVIRONMENT`
 - `PORT`
+
+`pymes-accounting-migrate`:
+
+- `PYMES_DEPLOY_ENV` (empty locally; exactly `stg` or `prd` in Cloud Run).
+  This selects and fail-closes the expected accounting database and the
+  `pymes_v3_accounting_migrate_<env>` session role. It is deliberately named
+  differently from `ACCOUNTING_DEPLOY_ENV`: the shared migration binary reads
+  the Pymes deployment boundary, while the dedicated accounting admin binary
+  reads its own deployment boundary.
+- `DATABASE_URL` (migrator credential using the exact Cloud SQL socket,
+  database and owner-role option required by the selected environment).
+
+`PYMES_ENVIRONMENT` is an authentication-mode setting (`development`, `test`
+or a deployed environment); it is not a database-selection control and must
+not be substituted for either deployment variable above.
+
+Apply the headless migrations before starting the runtime. Migration
+`005_headless_reversal_integrity_reporting` adds the application-reversal
+reason digest and the reporting indexes to every existing tenant schema; the
+tenant-schema migration creates new organizations directly at that same
+shape. Runtime readiness requires the `005` migration record.
+
+After migrations, run `pymes-accounting-admin` once with
+`ACCOUNTING_ADMIN_OPERATION=sync-runtime-grants` before starting the runtime.
+This reapplies minimum privileges for existing organizations, including
+read-only access to the migration-version table required by readiness. The
+runtime cannot insert, update or delete migration records.
 
 The Pymes provisioning workload owns `ACCOUNTING_PROVISIONING_URL` and the
 Cloud Run ID-token source; Open Accounting neither reads metadata-server
@@ -140,3 +172,12 @@ from the retry. `actor_ref` is selected only from signed claims in this order:
 signed `sub`, `request_id`, `correlation_id` and `jti`; body fields cannot
 override them. Runtime and admin handlers reject a request whose
 `X-Correlation-ID` differs from the credential.
+
+The `*.completed` audit event is part of the same PostgreSQL transaction as
+each posting, journal reversal, open-item application, application reversal,
+period creation or period transition and its mutation receipt. Therefore an
+audit insert failure rolls the entire mutation back, and a committed mutation
+remains attributable even when the HTTP response receipt is never written.
+The later handler-level audit write is an idempotent repair. Replay audit
+events use the verified identity of the current retry, while completed events
+retain the verified identity supplied to the original atomic command.

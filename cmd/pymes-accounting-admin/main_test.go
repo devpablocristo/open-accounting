@@ -65,7 +65,7 @@ func TestRunEnforcesPymesAccountingAdminBoundaryBeforeProvisioning(t *testing.T)
 			databaseURL: reviewedAccountingAdminURL("stg"),
 			runtimeRole: "pymes_v3_accounting_stg",
 			ownerRole:   "pymes_v3_accounting_owner_stg",
-			want:        "deployment environment must be empty, stg, or prd",
+			want:        "ACCOUNTING_DEPLOY_ENV must be empty, stg, or prd",
 		},
 	}
 

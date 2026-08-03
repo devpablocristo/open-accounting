@@ -94,6 +94,7 @@ func TestAtomicReversalIsImmutableConcurrentIdempotentAndFXExact(t *testing.T) {
 		OriginalJournalEntryID: posted.JournalEntryID,
 		EffectiveAt:            time.Now().UTC(), Reason: "test-only reversal",
 		CorrelationID: "correlation-reversal-concurrent",
+		Audit:         integrationAuditMetadata("correlation-reversal-concurrent"),
 	}
 	const workers = 12
 	results := make(chan pymesaccounting.PostingResult, workers)
@@ -214,5 +215,119 @@ func TestAtomicReversalIsImmutableConcurrentIdempotentAndFXExact(t *testing.T) {
 	secondCommand.IdempotencyHash = strings.Repeat("4", 64)
 	if _, err := runtimeBridge.Reverse(fixture.ctx, secondCommand); !errors.Is(err, pymesaccounting.ErrIdempotencyKeyReused) {
 		t.Fatalf("second compensating entry accepted: %v", err)
+	}
+}
+
+func TestAtomicReversalIdempotencyKeyCannotClaimTwoOriginals(t *testing.T) {
+	fixture := newAtomicPostingFixture(t)
+	runtimeBridge := restrictedRuntimeBridge(t, fixture)
+	effectiveAt := time.Now().UTC()
+	firstOriginal := fixture.command(
+		"sales_invoice",
+		"reversal-key-first-original",
+		effectiveAt,
+	)
+	firstOriginal.IdempotencyHash = strings.Repeat("5", 64)
+	firstPosted, err := fixture.bridge.Post(fixture.ctx, firstOriginal)
+	if err != nil {
+		t.Fatal(err)
+	}
+	secondOriginal := fixture.command(
+		"sales_invoice",
+		"reversal-key-second-original",
+		effectiveAt,
+	)
+	secondOriginal.IdempotencyHash = strings.Repeat("6", 64)
+	secondPosted, err := fixture.bridge.Post(fixture.ctx, secondOriginal)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	sharedKey := "reversal-shared-two-originals"
+	commands := []pymesaccounting.ReversalCommand{
+		{
+			CommandID: uuid.NewString(), OrganizationID: fixture.orgID,
+			IdempotencyKey: sharedKey, IdempotencyHash: strings.Repeat("7", 64),
+			SourceVersion: 1, SnapshotDigest: strings.Repeat("8", 64),
+			OriginalJournalEntryID: firstPosted.JournalEntryID,
+			EffectiveAt:            effectiveAt,
+			Reason:                 "first competing reversal",
+			CorrelationID:          "correlation-first-competing-reversal",
+			Audit:                  integrationAuditMetadata("correlation-first-competing-reversal"),
+		},
+		{
+			CommandID: uuid.NewString(), OrganizationID: fixture.orgID,
+			IdempotencyKey: sharedKey, IdempotencyHash: strings.Repeat("9", 64),
+			SourceVersion: 1, SnapshotDigest: strings.Repeat("a", 64),
+			OriginalJournalEntryID: secondPosted.JournalEntryID,
+			EffectiveAt:            effectiveAt,
+			Reason:                 "second competing reversal",
+			CorrelationID:          "correlation-second-competing-reversal",
+			Audit:                  integrationAuditMetadata("correlation-second-competing-reversal"),
+		},
+	}
+
+	start := make(chan struct{})
+	errs := make(chan error, len(commands))
+	var wait sync.WaitGroup
+	wait.Add(len(commands))
+	for _, command := range commands {
+		command := command
+		go func() {
+			defer wait.Done()
+			<-start
+			_, err := runtimeBridge.Reverse(fixture.ctx, command)
+			errs <- err
+		}()
+	}
+	close(start)
+	wait.Wait()
+	close(errs)
+
+	succeeded, conflicted := 0, 0
+	for err := range errs {
+		switch {
+		case err == nil:
+			succeeded++
+		case errors.Is(err, pymesaccounting.ErrIdempotencyKeyReused):
+			conflicted++
+		default:
+			t.Fatalf("competing reversal error=%v", err)
+		}
+	}
+	if succeeded != 1 || conflicted != 1 {
+		t.Fatalf("succeeded=%d conflicted=%d", succeeded, conflicted)
+	}
+
+	claims := integrationTable(fixture.tenant.SchemaName, "pymes_reversal_claims")
+	entries := integrationTable(fixture.tenant.SchemaName, "journal_entries")
+	var receiptCount, claimCount, reversalCount int
+	if err := fixture.pool.QueryRow(fixture.ctx, fmt.Sprintf(`
+		SELECT
+			(SELECT count(*)
+			 FROM public.pymes_accounting_commands
+			 WHERE organization_id=$1
+			   AND operation='mutation:reversal'
+			   AND idempotency_key=$2),
+			(SELECT count(*)
+			 FROM %s
+			 WHERE original_journal_entry_id IN ($3,$4)),
+			(SELECT count(*)
+			 FROM %s
+			 WHERE source_type='PYMES_V3_REVERSAL'
+			   AND source_id IN ($3,$4))`,
+		claims,
+		entries,
+	), fixture.orgID, sharedKey, firstPosted.JournalEntryID, secondPosted.JournalEntryID).
+		Scan(&receiptCount, &claimCount, &reversalCount); err != nil {
+		t.Fatal(err)
+	}
+	if receiptCount != 1 || claimCount != 1 || reversalCount != 1 {
+		t.Fatalf(
+			"receipts=%d claims=%d reversal_entries=%d",
+			receiptCount,
+			claimCount,
+			reversalCount,
+		)
 	}
 }

@@ -15,6 +15,8 @@ DECLARE
     posting_idempotency_table text;
     journal_sequences_table text;
     reversal_claims_table text;
+    invalid_application_reversals bigint;
+    journal_entries_index_definition text;
 BEGIN
     FOR organization IN
         SELECT tenant_id, schema_name
@@ -210,9 +212,65 @@ BEGIN
                 applied_at timestamptz NOT NULL,
                 reversal_command_id uuid UNIQUE,
                 reversed_at timestamptz,
-                created_at timestamptz NOT NULL DEFAULT now()
+                reversal_reason_hash char(64),
+                created_at timestamptz NOT NULL DEFAULT now(),
+                CONSTRAINT pymes_application_reversal_reason_hash_check CHECK (
+                    (
+                        reversal_command_id IS NULL
+                        AND reversed_at IS NULL
+                        AND reversal_reason_hash IS NULL
+                    )
+                    OR
+                    (
+                        reversal_command_id IS NOT NULL
+                        AND reversed_at IS NOT NULL
+                        AND reversal_reason_hash IS NOT NULL
+                        AND reversal_reason_hash::text ~ '^[0-9a-f]{64}$'
+                    )
+                )
             )
         $sql$, applications_table, open_items_table, open_items_table);
+        EXECUTE format(
+            'ALTER TABLE %s ADD COLUMN IF NOT EXISTS reversal_reason_hash char(64)',
+            applications_table
+        );
+        EXECUTE format(
+            'SELECT count(*) FROM %s
+             WHERE reversal_command_id IS NOT NULL
+               AND reversal_reason_hash IS NULL',
+            applications_table
+        ) INTO invalid_application_reversals;
+        IF invalid_application_reversals > 0 THEN
+            RAISE EXCEPTION USING
+                ERRCODE = 'check_violation',
+                MESSAGE = format(
+                    'cannot enforce application reversal integrity in schema %s: %s reversed application(s) have no reversal reason hash',
+                    organization.schema_name,
+                    invalid_application_reversals
+                );
+        END IF;
+        EXECUTE format(
+            'ALTER TABLE %s DROP CONSTRAINT IF EXISTS pymes_application_reversal_reason_hash_check',
+            applications_table
+        );
+        EXECUTE format(
+            'ALTER TABLE %s ADD CONSTRAINT pymes_application_reversal_reason_hash_check
+             CHECK (
+                (
+                    reversal_command_id IS NULL
+                    AND reversed_at IS NULL
+                    AND reversal_reason_hash IS NULL
+                )
+                OR
+                (
+                    reversal_command_id IS NOT NULL
+                    AND reversed_at IS NOT NULL
+                    AND reversal_reason_hash IS NOT NULL
+                    AND reversal_reason_hash::text ~ ''^[0-9a-f]{64}$''
+                )
+             )',
+            applications_table
+        );
 
         EXECUTE format($sql$
             CREATE TABLE IF NOT EXISTS %s (
@@ -270,6 +328,31 @@ BEGIN
              ON %s (original_journal_entry_id)
              WHERE original_journal_entry_id IS NOT NULL',
             entries_table
+        );
+        SELECT indexdef
+        INTO journal_entries_index_definition
+        FROM pg_indexes
+        WHERE schemaname = organization.schema_name
+          AND indexname = 'pymes_journal_entries_tenant_date_created_idx';
+        IF journal_entries_index_definition IS NULL OR
+           position(
+               '(tenant_id, entry_date DESC, created_at DESC, id DESC)'
+               IN journal_entries_index_definition
+           ) = 0 THEN
+            EXECUTE format(
+                'DROP INDEX IF EXISTS %I.pymes_journal_entries_tenant_date_created_idx',
+                organization.schema_name
+            );
+            EXECUTE format(
+                'CREATE INDEX pymes_journal_entries_tenant_date_created_idx
+                 ON %s (tenant_id, entry_date DESC, created_at DESC, id DESC)',
+                entries_table
+            );
+        END IF;
+        EXECUTE format(
+            'CREATE INDEX IF NOT EXISTS pymes_journal_lines_tenant_entry_idx
+             ON %s (tenant_id, journal_entry_id)',
+            lines_table
         );
         EXECUTE format(
             'CREATE INDEX IF NOT EXISTS pymes_open_items_aging_idx

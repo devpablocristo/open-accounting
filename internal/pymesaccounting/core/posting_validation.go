@@ -158,6 +158,8 @@ func validatePostingMetadata(command PostingCommand) error {
 		strings.TrimSpace(command.IdempotencyKey) == "" ||
 		len(command.IdempotencyHash) != 64 ||
 		strings.TrimSpace(command.CorrelationID) == "" ||
+		!command.Audit.Valid() ||
+		command.Audit.CorrelationID != command.CorrelationID ||
 		strings.TrimSpace(command.SourceType) == "" ||
 		strings.TrimSpace(command.SourceID) == "" ||
 		command.SourceVersion < 1 ||
