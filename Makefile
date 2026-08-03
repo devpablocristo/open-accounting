@@ -12,7 +12,7 @@ GOLANGCI_LINT ?= $(GO_BIN)/golangci-lint
 
 INTEGRATION_PACKAGE_LIST = git grep -l '^//go:build .*integration' -- '*_test.go' | while IFS= read -r file; do dirname "$$file"; done | sort -u | sed 's|^|./|'
 INTEGRATION_PACKAGE_SHARD = scripts/select-integration-packages.sh
-PYMES_HEADLESS_PACKAGES = ./cmd/pymes-accounting ./cmd/pymes-accounting-admin ./internal/pymesaccounting/... ./internal/database/pymesaccounting ./internal/database/pymesaccountingadmin ./internal/pymesaccountingadminhttp
+PYMES_HEADLESS_PACKAGES = ./cmd/pymes-accounting ./cmd/pymes-accounting-admin ./internal/pymesaccounting/... ./internal/pymesaccountingdbguard ./internal/database/pymesaccounting ./internal/database/pymesaccountingadmin ./internal/pymesaccountingadminhttp
 PYMES_HEADLESS_COVERAGE_PREFIXES = github.com/HMB-research/open-accounting/cmd/pymes-accounting github.com/HMB-research/open-accounting/internal/pymesaccounting github.com/HMB-research/open-accounting/internal/database/pymesaccounting
 
 # Default target

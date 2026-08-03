@@ -9,6 +9,7 @@ import (
 	"sort"
 	"strings"
 
+	pymesaccountingdbguard "github.com/HMB-research/open-accounting/internal/pymesaccountingdbguard"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -24,6 +25,7 @@ type migrationDB interface {
 
 type migrationPool interface {
 	migrationDB
+	QueryRow(ctx context.Context, sql string, args ...any) pgx.Row
 	Ping(ctx context.Context) error
 	Close()
 }
@@ -75,6 +77,14 @@ func runMigrationCLI(ctx context.Context, args []string, getenv func(string) str
 	if databaseURL == "" {
 		return fmt.Errorf("missing database URL: use -db flag or set DATABASE_URL env")
 	}
+	databaseGuard, err := pymesaccountingdbguard.NewPymesAccountingCloudSQLGuard(
+		databaseURL,
+		getenv("PYMES_DEPLOY_ENV"),
+		pymesaccountingdbguard.PymesAccountingMigrateAccess,
+	)
+	if err != nil {
+		return fmt.Errorf("validate accounting migration database boundary: %w", err)
+	}
 
 	// Connect to database
 	pool, err := newMigrationPool(ctx, databaseURL)
@@ -86,6 +96,9 @@ func runMigrationCLI(ctx context.Context, args []string, getenv func(string) str
 	// Test connection
 	if err := pool.Ping(ctx); err != nil {
 		return fmt.Errorf("failed to ping database: %w", err)
+	}
+	if err := databaseGuard.VerifySession(ctx, pool); err != nil {
+		return fmt.Errorf("verify accounting migration database boundary: %w", err)
 	}
 	log.Info().Msg("Connected to database")
 

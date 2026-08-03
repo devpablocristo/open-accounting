@@ -15,6 +15,7 @@ import (
 	pymesaccountingadmin "github.com/HMB-research/open-accounting/internal/database/pymesaccountingadmin"
 	"github.com/HMB-research/open-accounting/internal/pymesaccounting/identity"
 	pymesaccountingadminhttp "github.com/HMB-research/open-accounting/internal/pymesaccountingadminhttp"
+	pymesaccountingdbguard "github.com/HMB-research/open-accounting/internal/pymesaccountingdbguard"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -30,8 +31,20 @@ func run() error {
 
 	databaseURL := os.Getenv("ACCOUNTING_ADMIN_DATABASE_URL")
 	runtimeRole := os.Getenv("ACCOUNTING_RUNTIME_ROLE")
+	ownerRole := os.Getenv("ACCOUNTING_OWNER_ROLE")
 	if databaseURL == "" || runtimeRole == "" {
 		return errors.New("ACCOUNTING_ADMIN_DATABASE_URL and ACCOUNTING_RUNTIME_ROLE are required")
+	}
+	databaseGuard, err := pymesaccountingdbguard.NewPymesAccountingCloudSQLGuard(
+		databaseURL,
+		os.Getenv("ACCOUNTING_DEPLOY_ENV"),
+		pymesaccountingdbguard.PymesAccountingAdminAccess,
+	)
+	if err != nil {
+		return fmt.Errorf("validate accounting admin database boundary: %w", err)
+	}
+	if err := databaseGuard.ValidateAdminRoles(runtimeRole, ownerRole); err != nil {
+		return fmt.Errorf("validate accounting admin role boundary: %w", err)
 	}
 	migrationPath := os.Getenv("ACCOUNTING_TENANT_SCHEMA_MIGRATION_PATH")
 	if migrationPath == "" {
@@ -58,9 +71,12 @@ func run() error {
 	if err := pool.Ping(pingContext); err != nil {
 		return fmt.Errorf("ping accounting admin database: %w", err)
 	}
+	if err := databaseGuard.VerifySession(pingContext, pool); err != nil {
+		return fmt.Errorf("verify accounting admin database boundary: %w", err)
+	}
 	provisioner, err := pymesaccountingadmin.New(pymesaccountingadmin.Config{
 		Pool: pool, RuntimeRole: runtimeRole,
-		OwnerRole:       os.Getenv("ACCOUNTING_OWNER_ROLE"),
+		OwnerRole:       ownerRole,
 		TenantSchemaSQL: schemaSQL,
 	})
 	if err != nil {

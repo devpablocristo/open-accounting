@@ -588,6 +588,118 @@ func TestRunMigrationCLIErrorBranchesUnit(t *testing.T) {
 	})
 }
 
+func TestRunMigrationCLIEnforcesPymesCloudSQLBoundaryBeforeDDL(t *testing.T) {
+	oldNewMigrationPool := newMigrationPool
+	defer func() {
+		newMigrationPool = oldNewMigrationPool
+	}()
+
+	t.Run("wrong target is rejected before connecting", func(t *testing.T) {
+		poolOpened := false
+		newMigrationPool = func(context.Context, string) (migrationPool, error) {
+			poolOpened = true
+			return newFakeMigrationPool(nil), nil
+		}
+		err := runMigrationCLI(
+			context.Background(),
+			[]string{"-db", "postgres://pymes_v3_accounting_migrate_stg:secret@/unrelated?host=/cloudsql/pymes-dev-352318:us-central1:pymes-dev-db&sslmode=disable&options=-c%20role%3Dpymes_v3_accounting_owner_stg"},
+			func(key string) string {
+				if key == "PYMES_DEPLOY_ENV" {
+					return "stg"
+				}
+				return ""
+			},
+		)
+		if err == nil || !strings.Contains(
+			err.Error(),
+			"validate accounting migration database boundary",
+		) {
+			t.Fatalf("unexpected error = %v", err)
+		}
+		if poolOpened {
+			t.Fatal("migration pool opened for an unexpected target")
+		}
+	})
+
+	t.Run("reviewed target verifies identity before first DDL", func(t *testing.T) {
+		directory := t.TempDir()
+		databaseURL := "postgres://pymes_v3_accounting_migrate_stg:secret@/pymes_v3_accounting_stg?host=/cloudsql/pymes-dev-352318:us-central1:pymes-dev-db&sslmode=disable&options=-c%20role%3Dpymes_v3_accounting_owner_stg"
+		pool := newFakeMigrationPool(nil)
+		pool.databaseName = "pymes_v3_accounting_stg"
+		pool.sessionUser = "pymes_v3_accounting_migrate_stg"
+		pool.currentUser = "pymes_v3_accounting_owner_stg"
+		newMigrationPool = func(_ context.Context, actualURL string) (migrationPool, error) {
+			if actualURL != databaseURL {
+				t.Fatalf("database URL = %q", actualURL)
+			}
+			return pool, nil
+		}
+
+		err := runMigrationCLI(
+			context.Background(),
+			[]string{"-path", directory},
+			func(key string) string {
+				switch key {
+				case "DATABASE_URL":
+					return databaseURL
+				case "PYMES_DEPLOY_ENV":
+					return "stg"
+				default:
+					return ""
+				}
+			},
+		)
+		if err != nil {
+			t.Fatalf("runMigrationCLI() error = %v", err)
+		}
+		if len(pool.operations) < 2 ||
+			pool.operations[0] != "identity" ||
+			pool.operations[1] != "exec" {
+			t.Fatalf("database operation order = %v, want identity before DDL", pool.operations)
+		}
+		if pool.identityQuery != "SELECT current_database(), session_user, current_user" {
+			t.Fatalf("identity query = %q", pool.identityQuery)
+		}
+		if !pool.closed {
+			t.Fatal("migration pool was not closed")
+		}
+	})
+
+	t.Run("unexpected connected identity aborts before DDL", func(t *testing.T) {
+		databaseURL := "postgres://pymes_v3_accounting_migrate_prd:secret@/pymes_v3_accounting_prd?host=/cloudsql/pymes-dev-352318:us-central1:pymes-dev-db&sslmode=disable&options=-c%20role%3Dpymes_v3_accounting_owner_prd"
+		pool := newFakeMigrationPool(nil)
+		pool.databaseName = "pymes_v3_accounting_prd"
+		pool.sessionUser = "pymes_v3_accounting_admin_prd"
+		pool.currentUser = "pymes_v3_accounting_owner_prd"
+		newMigrationPool = func(context.Context, string) (migrationPool, error) {
+			return pool, nil
+		}
+
+		err := runMigrationCLI(
+			context.Background(),
+			[]string{"-db", databaseURL},
+			func(key string) string {
+				if key == "PYMES_DEPLOY_ENV" {
+					return "prd"
+				}
+				return ""
+			},
+		)
+		if err == nil || !strings.Contains(
+			err.Error(),
+			"verify accounting migration database boundary",
+		) {
+			t.Fatalf("unexpected error = %v", err)
+		}
+		if len(pool.execs) != 0 {
+			t.Fatalf("DDL ran after identity mismatch: %v", pool.execs)
+		}
+		if !pool.closed {
+			t.Fatal("migration pool was not closed after identity mismatch")
+		}
+	})
+}
+
 func TestNamedMigrationTableRejectsInvalidIdentifiersUnit(t *testing.T) {
 	ctx := context.Background()
 	pool := newFakeMigrationPool(nil)
@@ -652,9 +764,11 @@ func writeUnitMigration(t *testing.T, dir, name, content string) {
 type fakeMigrationPool struct {
 	applied       map[string]bool
 	execs         []string
+	operations    []string
 	txs           []*fakeMigrationTx
 	execErr       error
 	queryErr      error
+	queryRowErr   error
 	rowsErr       error
 	scanErr       error
 	beginErr      error
@@ -663,6 +777,10 @@ type fakeMigrationPool struct {
 	commitErr     error
 	pingErr       error
 	closed        bool
+	identityQuery string
+	databaseName  string
+	sessionUser   string
+	currentUser   string
 }
 
 func newFakeMigrationPool(applied map[string]bool) *fakeMigrationPool {
@@ -675,6 +793,7 @@ func newFakeMigrationPool(applied map[string]bool) *fakeMigrationPool {
 
 func (p *fakeMigrationPool) Exec(_ context.Context, sql string, _ ...any) (pgconn.CommandTag, error) {
 	p.execs = append(p.execs, sql)
+	p.operations = append(p.operations, "exec")
 	if p.execErr != nil {
 		return pgconn.CommandTag{}, p.execErr
 	}
@@ -695,6 +814,16 @@ func (p *fakeMigrationPool) Query(_ context.Context, _ string, _ ...any) (pgx.Ro
 	sort.Strings(versions)
 
 	return &fakeMigrationRows{versions: versions, err: p.rowsErr, scanErr: p.scanErr}, nil
+}
+
+func (p *fakeMigrationPool) QueryRow(
+	_ context.Context,
+	sql string,
+	_ ...any,
+) pgx.Row {
+	p.identityQuery = sql
+	p.operations = append(p.operations, "identity")
+	return fakeMigrationIdentityRow{pool: p}
 }
 
 func (p *fakeMigrationPool) Begin(context.Context) (pgx.Tx, error) {
@@ -845,4 +974,30 @@ type fakeMigrationRow struct{}
 
 func (fakeMigrationRow) Scan(...any) error {
 	return errors.New("query row is not implemented")
+}
+
+type fakeMigrationIdentityRow struct {
+	pool *fakeMigrationPool
+}
+
+func (r fakeMigrationIdentityRow) Scan(destinations ...any) error {
+	if r.pool.queryRowErr != nil {
+		return r.pool.queryRowErr
+	}
+	if len(destinations) != 3 {
+		return errors.New("expected three identity scan destinations")
+	}
+	values := []string{
+		r.pool.databaseName,
+		r.pool.sessionUser,
+		r.pool.currentUser,
+	}
+	for index, destination := range destinations {
+		value, ok := destination.(*string)
+		if !ok {
+			return errors.New("expected string identity scan destination")
+		}
+		*value = values[index]
+	}
+	return nil
 }
