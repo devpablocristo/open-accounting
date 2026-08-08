@@ -269,7 +269,7 @@ func (b *Bridge) ApplyOpenItems(ctx context.Context, command ApplicationCommand)
 	if b.boundary == nil {
 		return OpenItemApplication{}, errors.New("accounting boundary not configured")
 	}
-	if strings.TrimSpace(command.CommandID) == "" ||
+	if !validApplicationUUIDs(command.CommandID, command.DebitOpenItemID, command.CreditOpenItemID) ||
 		strings.TrimSpace(command.OrganizationID) == "" ||
 		strings.TrimSpace(command.IdempotencyKey) == "" ||
 		command.SourceVersion < 1 ||
@@ -281,7 +281,7 @@ func (b *Bridge) ApplyOpenItems(ctx context.Context, command ApplicationCommand)
 	if err != nil {
 		return OpenItemApplication{}, err
 	}
-	amount, err := decimal.NewFromString(command.Amount)
+	amount, err := core.NormalizeApplicationAmount(command.Amount)
 	if err != nil {
 		return OpenItemApplication{}, errors.New("VALIDATION_ERROR")
 	}
@@ -314,7 +314,8 @@ func (b *Bridge) ReverseOpenItemApplication(ctx context.Context, command Applica
 	if b.boundary == nil {
 		return OpenItemApplication{}, errors.New("accounting boundary not configured")
 	}
-	if strings.TrimSpace(command.CommandID) == "" || strings.TrimSpace(command.OrganizationID) == "" ||
+	if !validApplicationUUIDs(command.CommandID, command.ApplicationID) ||
+		strings.TrimSpace(command.OrganizationID) == "" ||
 		strings.TrimSpace(command.IdempotencyKey) == "" || command.SourceVersion < 1 ||
 		!validPostingDigest(command.SnapshotDigest, true) || strings.TrimSpace(command.CorrelationID) == "" ||
 		strings.TrimSpace(command.ApplicationID) == "" || command.ReversedAt.IsZero() || strings.TrimSpace(command.Reason) == "" {
@@ -586,6 +587,19 @@ func (b *Bridge) RecordAudit(ctx context.Context, record AuditRecord) error {
 	return recorder.RecordAudit(ctx, record)
 }
 
+func (b *Bridge) LoadAudit(
+	ctx context.Context,
+	organizationID string,
+	action string,
+	commandID string,
+) (AuditRecord, bool, error) {
+	reader, ok := b.boundary.(core.AuditReader)
+	if !ok {
+		return AuditRecord{}, false, nil
+	}
+	return reader.LoadAudit(ctx, organizationID, action, commandID)
+}
+
 func (b *Bridge) resolve(ctx context.Context, organizationID string) (Tenant, error) {
 	tenant, err := b.resolver.Resolve(ctx, organizationID)
 	if err != nil {
@@ -609,7 +623,7 @@ func (b *Bridge) validateApplicationCommand(
 	if b.boundary == nil {
 		return decimal.Zero, errors.New("accounting boundary not configured")
 	}
-	if strings.TrimSpace(command.CommandID) == "" ||
+	if !validApplicationUUIDs(command.CommandID, command.DebitOpenItemID, command.CreditOpenItemID) ||
 		strings.TrimSpace(command.OrganizationID) == "" ||
 		strings.TrimSpace(command.IdempotencyKey) == "" ||
 		!validPostingDigest(command.IdempotencyHash, true) ||
@@ -620,7 +634,7 @@ func (b *Bridge) validateApplicationCommand(
 		command.Audit.CorrelationID != command.CorrelationID {
 		return decimal.Zero, errors.New("VALIDATION_ERROR")
 	}
-	amount, err := decimal.NewFromString(command.Amount)
+	amount, err := core.NormalizeApplicationAmount(command.Amount)
 	if err != nil {
 		return decimal.Zero, errors.New("VALIDATION_ERROR")
 	}
@@ -631,7 +645,7 @@ func validateApplicationReversalCommand(
 	command ApplicationReversalCommand,
 	requireIdempotencyHash bool,
 ) error {
-	if strings.TrimSpace(command.CommandID) == "" ||
+	if !validApplicationUUIDs(command.CommandID, command.ApplicationID) ||
 		strings.TrimSpace(command.OrganizationID) == "" ||
 		strings.TrimSpace(command.IdempotencyKey) == "" ||
 		(requireIdempotencyHash && !validPostingDigest(command.IdempotencyHash, true)) ||
@@ -646,6 +660,15 @@ func validateApplicationReversalCommand(
 		return errors.New("VALIDATION_ERROR")
 	}
 	return nil
+}
+
+func validApplicationUUIDs(values ...string) bool {
+	for _, value := range values {
+		if _, err := uuid.Parse(strings.TrimSpace(value)); err != nil {
+			return false
+		}
+	}
+	return true
 }
 
 // PostingSourceUUID is the stable journal source identity used by the Pymes

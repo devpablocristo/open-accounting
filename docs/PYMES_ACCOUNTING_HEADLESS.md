@@ -140,9 +140,12 @@ not be substituted for either deployment variable above.
 
 Apply the headless migrations before starting the runtime. Migration
 `005_headless_reversal_integrity_reporting` adds the application-reversal
-reason digest and the reporting indexes to every existing tenant schema; the
-tenant-schema migration creates new organizations directly at that same
-shape. Runtime readiness requires the `005` migration record.
+reason digest and the base reporting indexes. Migration
+`006_headless_open_item_semantics` upgrades every registered tenant with
+immutable open-item line/account identity, semantic application command
+claims, exact historical indexes and fail-closed legacy validation. The
+tenant-schema migration creates new organizations directly at the same final
+shape. Runtime readiness requires the `006` migration record.
 
 After migrations, run `pymes-accounting-admin` once with
 `ACCOUNTING_ADMIN_OPERATION=sync-runtime-grants` before starting the runtime.
@@ -178,6 +181,46 @@ each posting, journal reversal, open-item application, application reversal,
 period creation or period transition and its mutation receipt. Therefore an
 audit insert failure rolls the entire mutation back, and a committed mutation
 remains attributable even when the HTTP response receipt is never written.
-The later handler-level audit write is an idempotent repair. Replay audit
-events use the verified identity of the current retry, while completed events
-retain the verified identity supplied to the original atomic command.
+The later handler-level write verifies the same canonical audit identity and
+outcome; a conflicting duplicate fails closed instead of overwriting it.
+Replay audit events are separate attempts and use the verified identity of the
+current retry, while completed events retain the verified identity supplied to
+the original atomic command.
+
+## Open-item integrity and historical aging
+
+Every open item stores the exact `journal_entry_line_id` and `account_id` that
+created it. An application is accepted only when debit and credit items have a
+non-empty equal `party_ref`, the same control account and currency, and enough
+remaining balance. The database locks both items in a canonical order. A
+journal cannot be reversed while any application touching one of its items is
+active; the application must first be reversed. Reversals always create new
+ledger evidence and never edit journal lines.
+
+Application and reversal commands have semantic claims independent from their
+HTTP idempotency keys. A new key for the same command returns the original
+stored result, including both post-operation remaining amounts. A changed
+source version, snapshot digest or normalized payload returns
+`IDEMPOTENCY_KEY_REUSED` without mutation.
+
+Amounts persisted as `numeric(28,8)` are validated from their original decimal
+strings. More than eight fractional digits or an absolute value of `10^20` or
+greater is rejected before PostgreSQL can round it. Open-item lines also
+require a non-empty party reference.
+
+Aging uses the journal `entry_date` and an inclusive `as_of` date. Its cutoff
+is the exclusive UTC midnight at the start of the next day. Balances are
+reconstructed from immutable application intervals
+`[applied_at,reversed_at)` rather than today's cached `remaining_amount`.
+Migration `006` aborts atomically if legacy line identity is ambiguous, party
+or account control is inconsistent, current balances disagree with immutable
+applications, an application predates either source journal, or historical
+application intervals exceed the original amount.
+
+The `006` downgrade is intentionally irreversible: removing line identity and
+semantic claims would discard evidence required for safe retries. Take and
+verify a database backup before upgrading. Applications or application
+reversals committed before `006` have no trustworthy source version, snapshot
+digest or canonical post-operation balances from which to invent a claim;
+their existing HTTP key remains readable, but a new key for the same legacy
+command fails closed with `IDEMPOTENCY_KEY_REUSED`.

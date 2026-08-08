@@ -12,6 +12,12 @@ func TestLoadTenantSchemaMigrationRequiresCurrentIntegrityShape(t *testing.T) {
 		"pymes_reversal_claims",
 		"pymes_posting_claims",
 		"reversal_reason_hash",
+		"pymes_application_claims",
+		"pymes_application_reversal_claims",
+		"journal_entry_line_id",
+		"pymes_open_item_line_identity_fk",
+		"pymes_open_item_remaining_bounds_check",
+		"pymes_posting_claim_command_unique",
 		"pymes_journal_entries_tenant_date_created_idx",
 		"pymes_journal_lines_tenant_entry_idx",
 	}

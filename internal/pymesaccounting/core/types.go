@@ -26,6 +26,9 @@ var (
 	ErrOpenItemNotFound           = errors.New("OPEN_ITEM_NOT_FOUND")
 	ErrOpenItemCurrency           = errors.New("OPEN_ITEM_CURRENCY_MISMATCH")
 	ErrOpenItemAmountExceeded     = errors.New("OPEN_ITEM_AMOUNT_EXCEEDED")
+	ErrOpenItemParty              = errors.New("OPEN_ITEM_PARTY_MISMATCH")
+	ErrOpenItemAccount            = errors.New("OPEN_ITEM_ACCOUNT_MISMATCH")
+	ErrOpenItemApplicationActive  = errors.New("OPEN_ITEM_APPLICATION_ACTIVE")
 )
 
 const (
@@ -54,15 +57,17 @@ type Period struct {
 }
 
 type OpenItem struct {
-	ID               string          `json:"id"`
-	PartyRef         string          `json:"party_ref,omitempty"`
-	Kind             string          `json:"kind"`
-	OriginalAmount   decimal.Decimal `json:"original_amount"`
-	RemainingAmount  decimal.Decimal `json:"remaining_amount"`
-	Currency         string          `json:"currency"`
-	JournalEntryID   string          `json:"journal_entry_id"`
-	SourceDocumentID string          `json:"source_document_id,omitempty"`
-	CreatedAt        time.Time       `json:"created_at"`
+	ID                 string          `json:"id"`
+	PartyRef           string          `json:"party_ref,omitempty"`
+	AccountID          string          `json:"account_id"`
+	JournalEntryLineID string          `json:"journal_entry_line_id"`
+	Kind               string          `json:"kind"`
+	OriginalAmount     decimal.Decimal `json:"original_amount"`
+	RemainingAmount    decimal.Decimal `json:"remaining_amount"`
+	Currency           string          `json:"currency"`
+	JournalEntryID     string          `json:"journal_entry_id"`
+	SourceDocumentID   string          `json:"source_document_id,omitempty"`
+	CreatedAt          time.Time       `json:"created_at"`
 }
 
 type OpenItemApplication struct {
@@ -407,6 +412,10 @@ type AtomicBoundaryRepository interface {
 
 type AuditRecorder interface {
 	RecordAudit(context.Context, AuditRecord) error
+}
+
+type AuditReader interface {
+	LoadAudit(context.Context, string, string, string) (AuditRecord, bool, error)
 }
 
 func PostingSourceUUID(sourceType, sourceID string, version int) string {

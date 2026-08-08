@@ -520,11 +520,11 @@ func TestPeriodsApplicationsReportsAndCommandReceipts(t *testing.T) {
 		t.Fatalf("period=%+v err=%v", period, err)
 	}
 	application, err := bridge.ApplyOpenItems(context.Background(), ApplicationCommand{
-		CommandID: "cmd-a", OrganizationID: "org_a",
+		CommandID: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", OrganizationID: "org_a",
 		IdempotencyKey: "application-command-0001", SourceVersion: 1,
 		SnapshotDigest: strings.Repeat("a", 64), CorrelationID: "correlation-application",
-		DebitOpenItemID:  "debit",
-		CreditOpenItemID: "credit", Amount: "10.50", Currency: "ARS", AppliedAt: time.Now(),
+		DebitOpenItemID:  "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+		CreditOpenItemID: "cccccccc-cccc-4ccc-8ccc-cccccccccccc", Amount: "10.50", Currency: "ARS", AppliedAt: time.Now(),
 	})
 	if err != nil || application.ID == "" {
 		t.Fatalf("application=%+v err=%v", application, err)
