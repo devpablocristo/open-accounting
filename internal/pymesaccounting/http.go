@@ -174,15 +174,24 @@ func (h *HTTPHandler) postingCommand(w http.ResponseWriter, r *http.Request) {
 		writeBridgeError(w, err)
 		return
 	}
+	requestReplayed := result.Status == "duplicate"
+	canonicalAudit, err := h.canonicalMutationAudit(
+		r, organizationID, "posting.completed", input.CommandID, verifiedIdentity,
+	)
+	if err != nil {
+		writeBridgeError(w, err)
+		return
+	}
 	event := accountingEvent{
-		EventID: uuid.NewString(), CommandID: input.CommandID, OrganizationID: organizationID,
-		IdempotencyKey: key, RequestID: verifiedIdentity.RequestID,
-		CorrelationID: verifiedIdentity.CorrelationID,
-		ActorRef:      verifiedIdentity.EffectiveActorRef(),
-		WorkloadRef:   verifiedIdentity.Subject, TokenID: verifiedIdentity.TokenID,
+		EventID:   canonicalEventID(organizationID, "posting", key),
+		CommandID: input.CommandID, OrganizationID: organizationID,
+		IdempotencyKey: key, RequestID: canonicalAudit.RequestID,
+		CorrelationID: canonicalAudit.CorrelationID,
+		ActorRef:      canonicalAudit.ActorRef, WorkloadRef: canonicalAudit.WorkloadRef,
+		TokenID:       canonicalAudit.TokenID,
 		SourceVersion: input.SourceVersion, SnapshotDigest: input.SnapshotDigest,
-		Status: result.Status, JournalEntryID: result.JournalEntryID, OpenItemIDs: result.OpenItemIDs,
-		Source: &input.Source, OccurredAt: time.Now().UTC(),
+		Status: "posted", JournalEntryID: result.JournalEntryID, OpenItemIDs: result.OpenItemIDs,
+		Source: &input.Source, OccurredAt: canonicalAudit.CreatedAt.UTC(),
 	}
 	if err := h.bridge.RecordCommand(r.Context(), organizationID, "posting", key, hash, event); err != nil {
 		writeBridgeError(w, err)
@@ -198,16 +207,14 @@ func (h *HTTPHandler) postingCommand(w http.ResponseWriter, r *http.Request) {
 		writeBridgeError(w, err)
 		return
 	}
-	outcome := "succeeded"
-	if result.Status == "duplicate" {
-		outcome = "replayed"
-	}
-	if !h.recordAudit(w, r, event, "posting.completed", "journal_entry", event.JournalEntryID, outcome) {
-		return
-	}
 	status := http.StatusCreated
-	if result.Status == "duplicate" {
+	action, outcome := "posting.completed", "succeeded"
+	if requestReplayed {
 		status = http.StatusOK
+		action, outcome = "posting.replayed", "replayed"
+	}
+	if !h.recordAudit(w, r, event, action, "journal_entry", event.JournalEntryID, outcome) {
+		return
 	}
 	writeJSON(w, status, event)
 }
@@ -264,15 +271,24 @@ func (h *HTTPHandler) reversal(w http.ResponseWriter, r *http.Request) {
 		writeBridgeError(w, err)
 		return
 	}
+	requestReplayed := result.Status == "duplicate"
+	canonicalAudit, err := h.canonicalMutationAudit(
+		r, organizationID, "reversal.completed", input.CommandID, verifiedIdentity,
+	)
+	if err != nil {
+		writeBridgeError(w, err)
+		return
+	}
 	event := accountingEvent{
-		EventID: uuid.NewString(), CommandID: input.CommandID, OrganizationID: organizationID,
-		IdempotencyKey: key, RequestID: verifiedIdentity.RequestID,
-		CorrelationID: verifiedIdentity.CorrelationID,
-		ActorRef:      verifiedIdentity.EffectiveActorRef(),
-		WorkloadRef:   verifiedIdentity.Subject, TokenID: verifiedIdentity.TokenID,
+		EventID:   canonicalEventID(organizationID, "reversal", key),
+		CommandID: input.CommandID, OrganizationID: organizationID,
+		IdempotencyKey: key, RequestID: canonicalAudit.RequestID,
+		CorrelationID: canonicalAudit.CorrelationID,
+		ActorRef:      canonicalAudit.ActorRef, WorkloadRef: canonicalAudit.WorkloadRef,
+		TokenID:       canonicalAudit.TokenID,
 		SourceVersion: input.SourceVersion, SnapshotDigest: input.SnapshotDigest,
-		Status: result.Status, JournalEntryID: result.JournalEntryID, OpenItemIDs: result.OpenItemIDs,
-		OccurredAt: time.Now().UTC(),
+		Status: "reversed", JournalEntryID: result.JournalEntryID, OpenItemIDs: result.OpenItemIDs,
+		OccurredAt: canonicalAudit.CreatedAt.UTC(),
 	}
 	if err := h.bridge.RecordCommand(r.Context(), organizationID, "reversal", key, hash, event); err != nil {
 		writeBridgeError(w, err)
@@ -282,16 +298,14 @@ func (h *HTTPHandler) reversal(w http.ResponseWriter, r *http.Request) {
 		writeBridgeError(w, err)
 		return
 	}
-	outcome := "succeeded"
-	if result.Status == "duplicate" {
-		outcome = "replayed"
-	}
-	if !h.recordAudit(w, r, event, "reversal.completed", "journal_entry", event.JournalEntryID, outcome) {
-		return
-	}
 	status := http.StatusCreated
-	if result.Status == "duplicate" {
+	action, outcome := "reversal.completed", "succeeded"
+	if requestReplayed {
 		status = http.StatusOK
+		action, outcome = "reversal.replayed", "replayed"
+	}
+	if !h.recordAudit(w, r, event, action, "journal_entry", event.JournalEntryID, outcome) {
+		return
 	}
 	writeJSON(w, status, event)
 }
@@ -353,14 +367,23 @@ func (h *HTTPHandler) openItemApplication(w http.ResponseWriter, r *http.Request
 		writeBridgeError(w, err)
 		return
 	}
+	canonicalAudit, err := h.canonicalMutationAudit(
+		r, organizationID, "open_item_application.completed", input.CommandID,
+		verifiedIdentity,
+	)
+	if err != nil {
+		writeBridgeError(w, err)
+		return
+	}
 	event := accountingEvent{
-		EventID: uuid.NewString(), CommandID: input.CommandID, OrganizationID: organizationID,
-		IdempotencyKey: key, RequestID: verifiedIdentity.RequestID,
-		CorrelationID: verifiedIdentity.CorrelationID,
-		ActorRef:      verifiedIdentity.EffectiveActorRef(),
-		WorkloadRef:   verifiedIdentity.Subject, TokenID: verifiedIdentity.TokenID,
+		EventID:   canonicalEventID(organizationID, "open_item_application", key),
+		CommandID: input.CommandID, OrganizationID: organizationID,
+		IdempotencyKey: key, RequestID: canonicalAudit.RequestID,
+		CorrelationID: canonicalAudit.CorrelationID,
+		ActorRef:      canonicalAudit.ActorRef, WorkloadRef: canonicalAudit.WorkloadRef,
+		TokenID:       canonicalAudit.TokenID,
 		SourceVersion: input.SourceVersion, SnapshotDigest: input.SnapshotDigest,
-		Status: "applied", ApplicationID: result.ID, OccurredAt: time.Now().UTC(),
+		Status: "applied", ApplicationID: result.ID, OccurredAt: canonicalAudit.CreatedAt.UTC(),
 	}
 	if err := h.bridge.RecordCommand(r.Context(), organizationID, "open_item_application", key, hash, event); err != nil {
 		writeBridgeError(w, err)
@@ -370,13 +393,13 @@ func (h *HTTPHandler) openItemApplication(w http.ResponseWriter, r *http.Request
 		writeBridgeError(w, err)
 		return
 	}
-	outcome := "succeeded"
 	status := http.StatusCreated
+	action, outcome := "open_item_application.completed", "succeeded"
 	if replayed {
-		outcome = "replayed"
 		status = http.StatusOK
+		action, outcome = "open_item_application.replayed", "replayed"
 	}
-	if !h.recordAudit(w, r, event, "open_item_application.completed", "application", event.ApplicationID, outcome) {
+	if !h.recordAudit(w, r, event, action, "application", event.ApplicationID, outcome) {
 		return
 	}
 	writeJSON(w, status, event)
@@ -439,14 +462,23 @@ func (h *HTTPHandler) openItemApplicationReversal(w http.ResponseWriter, r *http
 		writeBridgeError(w, err)
 		return
 	}
+	canonicalAudit, err := h.canonicalMutationAudit(
+		r, organizationID, "open_item_application_reversal.completed",
+		input.CommandID, verifiedIdentity,
+	)
+	if err != nil {
+		writeBridgeError(w, err)
+		return
+	}
 	event := accountingEvent{
-		EventID: uuid.NewString(), CommandID: input.CommandID, OrganizationID: organizationID,
-		IdempotencyKey: key, RequestID: verifiedIdentity.RequestID,
-		CorrelationID: verifiedIdentity.CorrelationID,
-		ActorRef:      verifiedIdentity.EffectiveActorRef(),
-		WorkloadRef:   verifiedIdentity.Subject, TokenID: verifiedIdentity.TokenID,
+		EventID:   canonicalEventID(organizationID, "open_item_application_reversal", key),
+		CommandID: input.CommandID, OrganizationID: organizationID,
+		IdempotencyKey: key, RequestID: canonicalAudit.RequestID,
+		CorrelationID: canonicalAudit.CorrelationID,
+		ActorRef:      canonicalAudit.ActorRef, WorkloadRef: canonicalAudit.WorkloadRef,
+		TokenID:       canonicalAudit.TokenID,
 		SourceVersion: input.SourceVersion, SnapshotDigest: input.SnapshotDigest,
-		Status: "reversed", ApplicationID: result.ID, OccurredAt: time.Now().UTC(),
+		Status: "reversed", ApplicationID: result.ID, OccurredAt: canonicalAudit.CreatedAt.UTC(),
 	}
 	if err := h.bridge.RecordCommand(r.Context(), organizationID, "open_item_application_reversal", key, hash, event); err != nil {
 		writeBridgeError(w, err)
@@ -456,13 +488,13 @@ func (h *HTTPHandler) openItemApplicationReversal(w http.ResponseWriter, r *http
 		writeBridgeError(w, err)
 		return
 	}
-	outcome := "succeeded"
 	status := http.StatusCreated
+	action, outcome := "open_item_application_reversal.completed", "succeeded"
 	if replayed {
-		outcome = "replayed"
 		status = http.StatusOK
+		action, outcome = "open_item_application_reversal.replayed", "replayed"
 	}
-	if !h.recordAudit(w, r, event, "open_item_application_reversal.completed", "application", event.ApplicationID, outcome) {
+	if !h.recordAudit(w, r, event, action, "application", event.ApplicationID, outcome) {
 		return
 	}
 	writeJSON(w, status, event)
@@ -672,7 +704,7 @@ func (h *HTTPHandler) report(w http.ResponseWriter, r *http.Request) {
 		}
 		if query.Has("cursor") {
 			options.Cursor = strings.TrimSpace(query.Get("cursor"))
-			if options.Cursor == "" {
+			if options.Cursor == "" || len(options.Cursor) > 2048 {
 				writeError(w, http.StatusBadRequest, "VALIDATION_ERROR")
 				return
 			}
@@ -723,6 +755,40 @@ func (h *HTTPHandler) recordAudit(
 	return true
 }
 
+func (h *HTTPHandler) canonicalMutationAudit(
+	r *http.Request,
+	organizationID string,
+	action string,
+	commandID string,
+	fallback InternalIdentity,
+) (AuditRecord, error) {
+	if h.bridge == nil {
+		return AuditRecord{}, ErrServiceUnavailable
+	}
+	record, found, err := h.bridge.LoadAudit(
+		r.Context(), organizationID, action, commandID,
+	)
+	if err != nil {
+		return AuditRecord{}, err
+	}
+	if found {
+		return record, nil
+	}
+	return AuditRecord{
+		OrganizationID: organizationID, Action: action, CommandID: commandID,
+		ActorRef: fallback.EffectiveActorRef(), WorkloadRef: fallback.Subject,
+		RequestID: fallback.RequestID, CorrelationID: fallback.CorrelationID,
+		TokenID: fallback.TokenID, Outcome: "succeeded", CreatedAt: time.Now().UTC(),
+	}, nil
+}
+
+func canonicalEventID(organizationID string, operation string, key string) string {
+	return uuid.NewSHA1(
+		uuid.NameSpaceURL,
+		[]byte("pymes-v3:accounting-event:"+organizationID+":"+operation+":"+key),
+	).String()
+}
+
 func (h *HTTPHandler) recordReplayAudits(
 	w http.ResponseWriter,
 	r *http.Request,
@@ -731,24 +797,6 @@ func (h *HTTPHandler) recordReplayAudits(
 	resourceType string,
 	resourceID string,
 ) bool {
-	completedOutcome := "succeeded"
-	if event.Status == "duplicate" {
-		completedOutcome = "replayed"
-	}
-	// Current atomic adapters commit the completed audit with the mutation.
-	// Keep this idempotent repair for receipts written by older runtimes and
-	// isolated adapter tests before recording the retry's replay audit.
-	if !h.recordAuditFromEvent(
-		w,
-		r,
-		event,
-		actionPrefix+".completed",
-		resourceType,
-		resourceID,
-		completedOutcome,
-	) {
-		return false
-	}
 	return h.recordAudit(
 		w,
 		r,
@@ -758,33 +806,6 @@ func (h *HTTPHandler) recordReplayAudits(
 		resourceID,
 		"replayed",
 	)
-}
-
-func (h *HTTPHandler) recordAuditFromEvent(
-	w http.ResponseWriter,
-	r *http.Request,
-	event accountingEvent,
-	action string,
-	resourceType string,
-	resourceID string,
-	outcome string,
-) bool {
-	if h.bridge == nil {
-		writeError(w, http.StatusServiceUnavailable, "SERVICE_UNAVAILABLE")
-		return false
-	}
-	if err := h.bridge.RecordAudit(r.Context(), AuditRecord{
-		ID: uuid.NewString(), OrganizationID: event.OrganizationID,
-		Action: action, CommandID: event.CommandID,
-		ResourceType: resourceType, ResourceID: resourceID,
-		ActorRef: event.ActorRef, WorkloadRef: event.WorkloadRef,
-		RequestID: event.RequestID, CorrelationID: event.CorrelationID,
-		TokenID: event.TokenID, Outcome: outcome, CreatedAt: time.Now().UTC(),
-	}); err != nil {
-		writeBridgeError(w, err)
-		return false
-	}
-	return true
 }
 
 func (h *HTTPHandler) authorize(w http.ResponseWriter, r *http.Request) (string, bool) {
@@ -899,6 +920,12 @@ func writeBridgeError(w http.ResponseWriter, err error) {
 		writeError(w, http.StatusUnprocessableEntity, "OPEN_ITEM_CURRENCY_MISMATCH")
 	case errors.Is(err, ErrOpenItemAmountExceeded):
 		writeError(w, http.StatusUnprocessableEntity, "OPEN_ITEM_AMOUNT_EXCEEDED")
+	case errors.Is(err, ErrOpenItemParty):
+		writeError(w, http.StatusUnprocessableEntity, "OPEN_ITEM_PARTY_MISMATCH")
+	case errors.Is(err, ErrOpenItemAccount):
+		writeError(w, http.StatusUnprocessableEntity, "OPEN_ITEM_ACCOUNT_MISMATCH")
+	case errors.Is(err, ErrOpenItemApplicationActive):
+		writeError(w, http.StatusUnprocessableEntity, "OPEN_ITEM_APPLICATION_ACTIVE")
 	case strings.Contains(err.Error(), "VALIDATION_ERROR"):
 		writeError(w, http.StatusUnprocessableEntity, "VALIDATION_ERROR")
 	default:

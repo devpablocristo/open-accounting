@@ -14,6 +14,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	pymesaccountingdb "github.com/HMB-research/open-accounting/internal/database/pymesaccounting"
 	pymesaccountingadmin "github.com/HMB-research/open-accounting/internal/database/pymesaccountingadmin"
@@ -80,6 +81,18 @@ func provisionHeadlessOrganization(
 	if _, err := pool.Exec(ctx, string(identityMetadataSQL)); err != nil {
 		t.Fatalf("apply verified identity metadata migration: %v", err)
 	}
+	for _, migrationName := range []string{
+		"005_headless_reversal_integrity_reporting.up.sql",
+		"006_headless_open_item_semantics.up.sql",
+	} {
+		migrationSQL, err := os.ReadFile(filepath.Join(migrationDirectory, migrationName))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := pool.Exec(ctx, string(migrationSQL)); err != nil {
+			t.Fatalf("apply %s: %v", migrationName, err)
+		}
+	}
 	if _, err := pool.Exec(ctx, `
 		CREATE TABLE IF NOT EXISTS public.pymes_headless_schema_migrations (
 			version varchar(255) PRIMARY KEY,
@@ -89,7 +102,8 @@ func provisionHeadlessOrganization(
 		VALUES ('001_headless_global'), ('002_headless_tenant_schema'),
 		       ('003_headless_provisioning_control'),
 		       ('004_verified_identity_metadata'),
-		       ('005_headless_reversal_integrity_reporting')
+		       ('005_headless_reversal_integrity_reporting'),
+		       ('006_headless_open_item_semantics')
 		ON CONFLICT (version) DO NOTHING`); err != nil {
 		t.Fatalf("record headless test migrations: %v", err)
 	}
@@ -487,6 +501,335 @@ func TestHeadlessProvisioningAndUpgradeMigrationProvideIntegrityShape(t *testing
 	assertHeadlessIntegrityShape(t, ctx, pool, tenant.SchemaName)
 }
 
+func TestHeadlessOpenItemSemanticsMigrationUpgradesAndIsRepeatable(t *testing.T) {
+	fixture := newAtomicPostingFixture(t)
+	cleanupAtomicFixtureOrganization(t, fixture)
+	command := fixture.command("sales_invoice", "migration-006-backfill", time.Now().UTC())
+	posted, err := fixture.bridge.Post(fixture.ctx, command)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(posted.OpenItemIDs) != 1 {
+		t.Fatalf("posting=%+v", posted)
+	}
+
+	schema := pgx.Identifier{fixture.tenant.SchemaName}.Sanitize()
+	openItems := schema + ".pymes_open_items"
+	lines := schema + ".journal_entry_lines"
+	postingClaims := schema + ".pymes_posting_claims"
+	applications := schema + ".pymes_open_item_applications"
+	var expectedAccountID, expectedLineID string
+	if err := fixture.pool.QueryRow(fixture.ctx, "SELECT account_id::text, journal_entry_line_id::text FROM "+openItems+" WHERE id=$1", posted.OpenItemIDs[0]).
+		Scan(&expectedAccountID, &expectedLineID); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := fixture.pool.Exec(fixture.ctx, "DROP TABLE "+schema+".pymes_application_reversal_claims; "+
+		"DROP TABLE "+schema+".pymes_application_claims; "+
+		"ALTER TABLE "+openItems+" DROP CONSTRAINT pymes_open_item_line_identity_fk; "+
+		"ALTER TABLE "+lines+" DROP CONSTRAINT pymes_journal_line_identity_unique; "+
+		"ALTER TABLE "+openItems+" DROP CONSTRAINT pymes_open_item_remaining_bounds_check; "+
+		"ALTER TABLE "+openItems+" DROP COLUMN account_id CASCADE; "+
+		"ALTER TABLE "+openItems+" DROP COLUMN journal_entry_line_id CASCADE; "+
+		"ALTER TABLE "+openItems+" ADD CONSTRAINT pymes_open_items_remaining_amount_check CHECK (remaining_amount >= 0); "+
+		"ALTER TABLE "+applications+" DROP CONSTRAINT pymes_application_distinct_items_check; "+
+		"ALTER TABLE "+applications+" DROP CONSTRAINT pymes_application_temporal_order_check; "+
+		"ALTER TABLE "+postingClaims+" DROP COLUMN command_id CASCADE; "+
+		"DROP INDEX "+schema+".pymes_open_items_aging_idx; "+
+		"CREATE INDEX pymes_open_items_aging_idx ON "+openItems+" (kind, currency, created_at) WHERE remaining_amount > 0; "+
+		"DROP INDEX IF EXISTS "+schema+".pymes_applications_debit_history_idx; "+
+		"DROP INDEX IF EXISTS "+schema+".pymes_applications_credit_history_idx"); err != nil {
+		t.Fatalf("prepare 005 tenant shape: %v", err)
+	}
+	assertHeadlessPre006Shape(t, fixture.ctx, fixture.pool, fixture.tenant.SchemaName)
+
+	upgradeSQL, err := os.ReadFile(filepath.Join(
+		"..", "..", "migrations", "pymes-accounting",
+		"006_headless_open_item_semantics.up.sql",
+	))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for attempt := 0; attempt < 2; attempt++ {
+		if _, err := fixture.pool.Exec(fixture.ctx, string(upgradeSQL)); err != nil {
+			t.Fatalf("apply migration 006 attempt %d: %v", attempt+1, err)
+		}
+	}
+	assertHeadlessIntegrityShape(
+		t, fixture.ctx, fixture.pool, fixture.tenant.SchemaName,
+	)
+
+	var accountID, lineID, commandID string
+	if err := fixture.pool.QueryRow(fixture.ctx, `
+		SELECT item.account_id::text, item.journal_entry_line_id::text, claim.command_id
+		FROM `+openItems+` AS item
+		JOIN `+postingClaims+` AS claim ON claim.journal_entry_id=item.journal_entry_id
+		WHERE item.id=$1`, posted.OpenItemIDs[0]).
+		Scan(&accountID, &lineID, &commandID); err != nil {
+		t.Fatal(err)
+	}
+	if accountID != expectedAccountID || lineID != expectedLineID || commandID != command.CommandID {
+		t.Fatalf(
+			"backfill account=%s line=%s command=%s want account=%s line=%s command=%s",
+			accountID, lineID, commandID, expectedAccountID, expectedLineID, command.CommandID,
+		)
+	}
+}
+
+func assertHeadlessPre006Shape(
+	t *testing.T,
+	ctx context.Context,
+	pool *pgxpool.Pool,
+	schemaName string,
+) {
+	t.Helper()
+	var identityColumns, semanticClaims, postingCommandColumns, finalConstraints, historyIndexes int
+	if err := pool.QueryRow(ctx, `
+		SELECT
+			(SELECT count(*) FROM information_schema.columns
+			 WHERE table_schema=$1 AND table_name='pymes_open_items'
+			   AND column_name IN ('account_id','journal_entry_line_id')),
+			(SELECT count(*) FROM information_schema.tables
+			 WHERE table_schema=$1
+			   AND table_name IN ('pymes_application_claims','pymes_application_reversal_claims')),
+			(SELECT count(*) FROM information_schema.columns
+			 WHERE table_schema=$1 AND table_name='pymes_posting_claims'
+			   AND column_name='command_id'),
+			(SELECT count(*) FROM pg_constraint AS invariant
+			 JOIN pg_class AS relation ON relation.oid=invariant.conrelid
+			 JOIN pg_namespace AS namespace ON namespace.oid=relation.relnamespace
+			 WHERE namespace.nspname=$1
+			   AND invariant.conname IN (
+				'pymes_journal_line_identity_unique',
+				'pymes_open_item_line_identity_fk',
+				'pymes_open_item_remaining_bounds_check',
+				'pymes_application_distinct_items_check',
+				'pymes_application_temporal_order_check',
+				'pymes_posting_claim_command_unique'
+			   )),
+			(SELECT count(*) FROM pg_indexes
+			 WHERE schemaname=$1
+			   AND indexname IN (
+				'pymes_applications_debit_history_idx',
+				'pymes_applications_credit_history_idx'
+			   ))`, schemaName).Scan(
+		&identityColumns, &semanticClaims, &postingCommandColumns,
+		&finalConstraints, &historyIndexes,
+	); err != nil {
+		t.Fatal(err)
+	}
+	if identityColumns != 0 || semanticClaims != 0 || postingCommandColumns != 0 ||
+		finalConstraints != 0 || historyIndexes != 0 {
+		t.Fatalf(
+			"schema=%s is not historical 005 shape: identity=%d claims=%d command=%d constraints=%d indexes=%d",
+			schemaName, identityColumns, semanticClaims, postingCommandColumns,
+			finalConstraints, historyIndexes,
+		)
+	}
+	var agingDefinition string
+	if err := pool.QueryRow(ctx, `
+		SELECT indexdef FROM pg_indexes
+		WHERE schemaname=$1 AND indexname='pymes_open_items_aging_idx'`,
+		schemaName,
+	).Scan(&agingDefinition); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(agingDefinition, "(kind, currency, created_at)") ||
+		!strings.Contains(agingDefinition, "remaining_amount >") {
+		t.Fatalf("schema=%s historical aging index=%q", schemaName, agingDefinition)
+	}
+}
+
+func TestHeadlessOpenItemSemanticsMigrationRejectsAmbiguousLineAtomically(t *testing.T) {
+	fixture := newAtomicPostingFixture(t)
+	cleanupAtomicFixtureOrganization(t, fixture)
+	posted, err := fixture.bridge.Post(
+		fixture.ctx,
+		fixture.command("sales_invoice", "migration-006-ambiguous", time.Now().UTC()),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	schema := pgx.Identifier{fixture.tenant.SchemaName}.Sanitize()
+	openItems := schema + ".pymes_open_items"
+	lines := schema + ".journal_entry_lines"
+	duplicateLineID := uuid.NewString()
+	if _, err := fixture.pool.Exec(fixture.ctx, `
+		INSERT INTO `+lines+` (
+			id, tenant_id, journal_entry_id, account_id, description,
+			debit_amount, credit_amount, currency, exchange_rate,
+			base_debit, base_credit
+		)
+		SELECT $2, line.tenant_id, line.journal_entry_id, line.account_id,
+		       'ambiguous immutable candidate', line.debit_amount,
+		       line.credit_amount, line.currency, line.exchange_rate,
+		       line.base_debit, line.base_credit
+		FROM `+lines+` AS line
+		JOIN `+openItems+` AS item ON item.journal_entry_line_id=line.id
+		WHERE item.id=$1`, posted.OpenItemIDs[0], duplicateLineID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fixture.pool.Exec(fixture.ctx,
+		"ALTER TABLE "+openItems+" DROP COLUMN account_id CASCADE; "+
+			"ALTER TABLE "+openItems+" DROP COLUMN journal_entry_line_id CASCADE"); err != nil {
+		t.Fatal(err)
+	}
+
+	upgradeSQL, err := os.ReadFile(filepath.Join(
+		"..", "..", "migrations", "pymes-accounting",
+		"006_headless_open_item_semantics.up.sql",
+	))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fixture.pool.Exec(fixture.ctx, string(upgradeSQL)); err == nil {
+		t.Fatal("migration 006 accepted an ambiguous open-item line")
+	} else if !strings.Contains(err.Error(), "cannot backfill open-item line identity in schema "+fixture.tenant.SchemaName) {
+		t.Fatalf("migration error=%v", err)
+	}
+
+	var identityColumns int
+	if err := fixture.pool.QueryRow(fixture.ctx, `
+		SELECT count(*)
+		FROM information_schema.columns
+		WHERE table_schema=$1 AND table_name='pymes_open_items'
+		  AND column_name IN ('account_id','journal_entry_line_id')`,
+		fixture.tenant.SchemaName,
+	).Scan(&identityColumns); err != nil {
+		t.Fatal(err)
+	}
+	if identityColumns != 0 {
+		t.Fatalf("failed migration left %d identity columns", identityColumns)
+	}
+}
+
+func TestHeadlessOpenItemSemanticsMigrationRejectsHistoricalOvercommit(t *testing.T) {
+	fixture := newAtomicPostingFixture(t)
+	cleanupAtomicFixtureOrganization(t, fixture)
+	at := time.Now().UTC().Truncate(time.Second)
+	debit := finalPostOpenItem(
+		t, fixture, "migration-overlap-debit", "1200", "debit",
+		"party-migration-overlap", "100.00", at,
+	)
+	credit := finalPostOpenItem(
+		t, fixture, "migration-overlap-credit", "1200", "credit",
+		"party-migration-overlap", "100.00", at,
+	)
+	schema := pgx.Identifier{fixture.tenant.SchemaName}.Sanitize()
+	applications := schema + ".pymes_open_item_applications"
+	if _, err := fixture.pool.Exec(fixture.ctx, `
+		INSERT INTO `+applications+` (
+			id, command_id, debit_open_item_id, credit_open_item_id,
+			amount, currency, applied_at, reversal_command_id, reversed_at,
+			reversal_reason_hash
+		) VALUES
+			($1,$2,$3,$4,60,'ARS',$5,$6,$7,$8),
+			($9,$10,$3,$4,60,'ARS',$11,$12,$13,$14)`,
+		uuid.NewString(), uuid.NewString(), debit.OpenItemIDs[0], credit.OpenItemIDs[0],
+		at.Add(time.Hour), uuid.NewString(), at.Add(3*time.Hour), strings.Repeat("a", 64),
+		uuid.NewString(), uuid.NewString(), at.Add(2*time.Hour), uuid.NewString(),
+		at.Add(4*time.Hour), strings.Repeat("b", 64),
+	); err != nil {
+		t.Fatal(err)
+	}
+
+	upgradeSQL, err := os.ReadFile(filepath.Join(
+		"..", "..", "migrations", "pymes-accounting",
+		"006_headless_open_item_semantics.up.sql",
+	))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fixture.pool.Exec(fixture.ctx, string(upgradeSQL)); err == nil {
+		t.Fatal("migration 006 accepted overlapping applications above original amount")
+	} else if !strings.Contains(
+		err.Error(),
+		"cannot enforce historical open-item balances in schema "+fixture.tenant.SchemaName,
+	) {
+		t.Fatalf("migration error=%v", err)
+	}
+}
+
+func TestHeadlessOpenItemSemanticsMigrationRejectsApplicationBeforeJournalDate(t *testing.T) {
+	fixture := newAtomicPostingFixture(t)
+	cleanupAtomicFixtureOrganization(t, fixture)
+	journalDate := time.Now().UTC().Truncate(24*time.Hour).AddDate(0, 0, 10)
+	debit := finalPostOpenItem(
+		t, fixture, "migration-predated-debit", "1200", "debit",
+		"party-migration-predated", "100.00", journalDate,
+	)
+	credit := finalPostOpenItem(
+		t, fixture, "migration-predated-credit", "1200", "credit",
+		"party-migration-predated", "100.00", journalDate,
+	)
+	schema := pgx.Identifier{fixture.tenant.SchemaName}.Sanitize()
+	openItems := schema + ".pymes_open_items"
+	applications := schema + ".pymes_open_item_applications"
+	connection, err := fixture.pool.Acquire(fixture.ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		_, _ = connection.Exec(context.Background(), "SET TIME ZONE 'UTC'")
+		connection.Release()
+	}()
+	// A session timezone ahead of UTC would turn 23:30 UTC into the journal
+	// date if the migration used a session-dependent timestamptz::date cast.
+	if _, err := connection.Exec(fixture.ctx, "SET TIME ZONE 'Pacific/Kiritimati'"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := connection.Exec(
+		fixture.ctx,
+		"UPDATE "+openItems+" SET remaining_amount=90 WHERE id=ANY($1::uuid[])",
+		[]string{debit.OpenItemIDs[0], credit.OpenItemIDs[0]},
+	); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := connection.Exec(fixture.ctx, `
+		INSERT INTO `+applications+` (
+			id, command_id, debit_open_item_id, credit_open_item_id,
+			amount, currency, applied_at
+		) VALUES ($1,$2,$3,$4,10,'ARS',$5)`,
+		uuid.NewString(), uuid.NewString(), debit.OpenItemIDs[0], credit.OpenItemIDs[0],
+		journalDate.Add(-30*time.Minute),
+	); err != nil {
+		t.Fatal(err)
+	}
+
+	upgradeSQL, err := os.ReadFile(filepath.Join(
+		"..", "..", "migrations", "pymes-accounting",
+		"006_headless_open_item_semantics.up.sql",
+	))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := connection.Exec(fixture.ctx, string(upgradeSQL)); err == nil {
+		t.Fatal("migration 006 accepted an application before its source journal date")
+	} else if !strings.Contains(
+		err.Error(),
+		"cannot enforce open-item application integrity in schema "+fixture.tenant.SchemaName,
+	) {
+		t.Fatalf("migration error=%v", err)
+	}
+}
+
+func cleanupAtomicFixtureOrganization(t *testing.T, fixture atomicPostingFixture) {
+	t.Helper()
+	schema := pgx.Identifier{fixture.tenant.SchemaName}.Sanitize()
+	t.Cleanup(func() {
+		ctx := context.Background()
+		_, _ = fixture.pool.Exec(ctx, "DROP SCHEMA IF EXISTS "+schema+" CASCADE")
+		for _, statement := range []string{
+			"DELETE FROM public.pymes_accounting_audit_events WHERE organization_id=$1",
+			"DELETE FROM public.pymes_accounting_provision_commands WHERE organization_id=$1",
+			"DELETE FROM public.pymes_accounting_commands WHERE organization_id=$1",
+			"DELETE FROM public.pymes_accounting_organizations WHERE organization_id=$1",
+		} {
+			_, _ = fixture.pool.Exec(ctx, statement, fixture.orgID)
+		}
+	})
+}
+
 func TestHeadlessReversalIntegrityMigrationRejectsUnverifiableHistoryAtomically(t *testing.T) {
 	databaseURL := os.Getenv("ACCOUNTING_DATABASE_TEST_URL")
 	if databaseURL == "" {
@@ -515,19 +858,24 @@ func TestHeadlessReversalIntegrityMigrationRejectsUnverifiableHistoryAtomically(
 	t.Cleanup(func() {
 		cleanupContext := context.Background()
 		_, _ = pool.Exec(cleanupContext, "DROP SCHEMA IF EXISTS "+schema+" CASCADE")
-		_, _ = pool.Exec(cleanupContext, `
-			DELETE FROM public.pymes_accounting_audit_events WHERE organization_id=$1;
-			DELETE FROM public.pymes_accounting_provision_commands WHERE organization_id=$1;
-			DELETE FROM public.pymes_accounting_commands WHERE organization_id=$1;
-			DELETE FROM public.pymes_accounting_organizations WHERE organization_id=$1`,
-			organizationID,
-		)
+		for _, statement := range []string{
+			"DELETE FROM public.pymes_accounting_audit_events WHERE organization_id=$1",
+			"DELETE FROM public.pymes_accounting_provision_commands WHERE organization_id=$1",
+			"DELETE FROM public.pymes_accounting_commands WHERE organization_id=$1",
+			"DELETE FROM public.pymes_accounting_organizations WHERE organization_id=$1",
+		} {
+			_, _ = pool.Exec(cleanupContext, statement, organizationID)
+		}
 	})
 
+	accounts := schema + ".accounts"
 	entries := schema + ".journal_entries"
+	lines := schema + ".journal_entry_lines"
 	openItems := schema + ".pymes_open_items"
 	applications := schema + ".pymes_open_item_applications"
 	entryID := uuid.NewString()
+	debitLineID := uuid.NewString()
+	creditLineID := uuid.NewString()
 	debitOpenItemID := uuid.NewString()
 	creditOpenItemID := uuid.NewString()
 	applicationID := uuid.NewString()
@@ -550,15 +898,38 @@ func TestHeadlessReversalIntegrityMigrationRejectsUnverifiableHistoryAtomically(
 	); err != nil {
 		t.Fatalf("prepare historical journal entry: %v", err)
 	}
-	if _, err := pool.Exec(ctx, "INSERT INTO "+openItems+` (
-			id, party_ref, kind, original_amount, remaining_amount, currency,
-			journal_entry_id, created_at
+	var accountID string
+	if err := pool.QueryRow(ctx, "SELECT id::text FROM "+accounts+" WHERE code='1200'").
+		Scan(&accountID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(ctx, "INSERT INTO "+lines+` (
+			id, tenant_id, journal_entry_id, account_id, description,
+			debit_amount, credit_amount, currency, exchange_rate,
+			base_debit, base_credit
 		) VALUES
-			($1, 'party-debit', 'debit', 100, 50, 'ARS', $3, now()),
-			($2, 'party-credit', 'credit', 100, 50, 'ARS', $3, now())`,
+			($1,$3,$4,$5,'historical debit',100,0,'ARS',1,100,0),
+			($2,$3,$4,$5,'historical credit',0,100,'ARS',1,0,100)`,
+		debitLineID,
+		creditLineID,
+		tenant.TenantID,
+		entryID,
+		accountID,
+	); err != nil {
+		t.Fatalf("prepare historical journal lines: %v", err)
+	}
+	if _, err := pool.Exec(ctx, "INSERT INTO "+openItems+` (
+			id, party_ref, account_id, journal_entry_line_id, kind,
+			original_amount, remaining_amount, currency, journal_entry_id, created_at
+		) VALUES
+			($1, 'party-debit', $4, $5, 'debit', 100, 50, 'ARS', $3, now()),
+			($2, 'party-credit', $4, $6, 'credit', 100, 50, 'ARS', $3, now())`,
 		debitOpenItemID,
 		creditOpenItemID,
 		entryID,
+		accountID,
+		debitLineID,
+		creditLineID,
 	); err != nil {
 		t.Fatalf("prepare historical open items: %v", err)
 	}
@@ -676,22 +1047,22 @@ func TestBoundaryReadinessRequiresLatestHeadlessMigration(t *testing.T) {
 	}
 	if _, err := pool.Exec(ctx, `
 		DELETE FROM public.pymes_headless_schema_migrations
-		WHERE version='005_headless_reversal_integrity_reporting'`); err != nil {
+		WHERE version='006_headless_open_item_semantics'`); err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() {
 		_, _ = pool.Exec(context.Background(), `
 			INSERT INTO public.pymes_headless_schema_migrations(version)
-			VALUES ('005_headless_reversal_integrity_reporting')
+			VALUES ('006_headless_open_item_semantics')
 			ON CONFLICT (version) DO NOTHING`)
 	})
 	if err := store.Ping(ctx); err == nil ||
-		!strings.Contains(err.Error(), "005_headless_reversal_integrity_reporting") {
-		t.Fatalf("readiness without 005 error=%v", err)
+		!strings.Contains(err.Error(), "006_headless_open_item_semantics") {
+		t.Fatalf("readiness without 006 error=%v", err)
 	}
 	if _, err := pool.Exec(ctx, `
 		INSERT INTO public.pymes_headless_schema_migrations(version)
-		VALUES ('005_headless_reversal_integrity_reporting')
+		VALUES ('006_headless_open_item_semantics')
 		ON CONFLICT (version) DO NOTHING`); err != nil {
 		t.Fatal(err)
 	}
@@ -763,9 +1134,55 @@ func assertHeadlessIntegrityShape(
 		}
 	}
 
+	var identityColumns, semanticClaimTables, postingCommandColumns int
+	if err := pool.QueryRow(ctx, `
+		SELECT
+			(SELECT count(*) FROM information_schema.columns
+			 WHERE table_schema=$1 AND table_name='pymes_open_items'
+			   AND column_name IN ('account_id','journal_entry_line_id')
+			   AND is_nullable='NO'),
+			(SELECT count(*) FROM information_schema.tables
+			 WHERE table_schema=$1
+			   AND table_name IN ('pymes_application_claims','pymes_application_reversal_claims')),
+			(SELECT count(*) FROM information_schema.columns
+			 WHERE table_schema=$1 AND table_name='pymes_posting_claims'
+			   AND column_name='command_id' AND data_type='text' AND is_nullable='NO')`,
+		schemaName,
+	).Scan(&identityColumns, &semanticClaimTables, &postingCommandColumns); err != nil {
+		t.Fatal(err)
+	}
+	if identityColumns != 2 || semanticClaimTables != 2 || postingCommandColumns != 1 {
+		t.Fatalf(
+			"schema=%s identity_columns=%d semantic_claim_tables=%d posting_command_columns=%d",
+			schemaName, identityColumns, semanticClaimTables, postingCommandColumns,
+		)
+	}
+
+	var invariantConstraints int
+	if err := pool.QueryRow(ctx, `
+		SELECT count(*)
+		FROM pg_constraint AS invariant
+		JOIN pg_class AS relation ON relation.oid=invariant.conrelid
+		JOIN pg_namespace AS namespace ON namespace.oid=relation.relnamespace
+		WHERE namespace.nspname=$1
+		  AND invariant.conname IN (
+			'pymes_journal_line_identity_unique',
+			'pymes_open_item_line_identity_fk',
+			'pymes_open_item_remaining_bounds_check',
+			'pymes_application_temporal_order_check',
+			'pymes_posting_claim_command_unique'
+		  )`, schemaName).Scan(&invariantConstraints); err != nil {
+		t.Fatal(err)
+	}
+	if invariantConstraints != 5 {
+		t.Fatalf("schema=%s invariant constraints=%d", schemaName, invariantConstraints)
+	}
+
 	indexes := map[string]string{
 		"pymes_journal_entries_tenant_date_created_idx": "(tenant_id, entry_date DESC, created_at DESC, id DESC)",
 		"pymes_journal_lines_tenant_entry_idx":          "(tenant_id, journal_entry_id)",
+		"pymes_applications_debit_history_idx":          "(debit_open_item_id, applied_at, reversed_at)",
+		"pymes_applications_credit_history_idx":         "(credit_open_item_id, applied_at, reversed_at)",
 	}
 	for indexName, columns := range indexes {
 		var definition string

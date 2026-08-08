@@ -11,6 +11,8 @@ DECLARE
     periods_table text;
     open_items_table text;
     applications_table text;
+    application_claims_table text;
+    application_reversal_claims_table text;
     posting_claims_table text;
     posting_idempotency_table text;
     journal_sequences_table text;
@@ -29,6 +31,8 @@ BEGIN
         periods_table := format('%I.pymes_periods', organization.schema_name);
         open_items_table := format('%I.pymes_open_items', organization.schema_name);
         applications_table := format('%I.pymes_open_item_applications', organization.schema_name);
+        application_claims_table := format('%I.pymes_application_claims', organization.schema_name);
+        application_reversal_claims_table := format('%I.pymes_application_reversal_claims', organization.schema_name);
         posting_claims_table := format('%I.pymes_posting_claims', organization.schema_name);
         posting_idempotency_table := format('%I.pymes_posting_idempotency', organization.schema_name);
         journal_sequences_table := format('%I.pymes_journal_sequences', organization.schema_name);
@@ -157,6 +161,8 @@ BEGIN
                 base_credit numeric(28,8) NOT NULL DEFAULT 0,
                 vat_rate numeric(5,2) NOT NULL DEFAULT 0,
                 is_vat_inclusive boolean NOT NULL DEFAULT false,
+				CONSTRAINT pymes_journal_line_identity_unique
+					UNIQUE (id, account_id, journal_entry_id),
                 CHECK (debit_amount >= 0 AND credit_amount >= 0),
                 CHECK (NOT (debit_amount > 0 AND credit_amount > 0)),
                 CHECK (base_debit >= 0 AND base_credit >= 0),
@@ -190,21 +196,28 @@ BEGIN
             CREATE TABLE IF NOT EXISTS %s (
                 id uuid PRIMARY KEY,
                 party_ref text,
+                account_id uuid NOT NULL REFERENCES %s(id) ON DELETE RESTRICT,
+                journal_entry_line_id uuid NOT NULL,
                 kind text NOT NULL CHECK (kind IN ('debit','credit')),
                 original_amount numeric(28,8) NOT NULL CHECK (original_amount > 0),
-                remaining_amount numeric(28,8) NOT NULL CHECK (remaining_amount >= 0),
+				remaining_amount numeric(28,8) NOT NULL,
                 currency char(3) NOT NULL,
                 journal_entry_id uuid NOT NULL REFERENCES %s(id) ON DELETE RESTRICT,
                 source_document_id text,
                 created_at timestamptz NOT NULL,
+				CONSTRAINT pymes_open_item_line_identity_fk
+					FOREIGN KEY (journal_entry_line_id, account_id, journal_entry_id)
+					REFERENCES %s(id, account_id, journal_entry_id) ON DELETE RESTRICT,
+				CONSTRAINT pymes_open_item_remaining_bounds_check
+					CHECK (remaining_amount >= 0 AND remaining_amount <= original_amount),
                 UNIQUE (journal_entry_id, id)
             )
-        $sql$, open_items_table, entries_table);
+        $sql$, open_items_table, accounts_table, entries_table, lines_table);
 
         EXECUTE format($sql$
             CREATE TABLE IF NOT EXISTS %s (
                 id uuid PRIMARY KEY,
-                command_id uuid NOT NULL UNIQUE,
+				command_id uuid NOT NULL UNIQUE,
                 debit_open_item_id uuid NOT NULL REFERENCES %s(id) ON DELETE RESTRICT,
                 credit_open_item_id uuid NOT NULL REFERENCES %s(id) ON DELETE RESTRICT,
                 amount numeric(28,8) NOT NULL CHECK (amount > 0),
@@ -227,9 +240,42 @@ BEGIN
                         AND reversal_reason_hash IS NOT NULL
                         AND reversal_reason_hash::text ~ '^[0-9a-f]{64}$'
                     )
-                )
+				),
+				CONSTRAINT pymes_application_distinct_items_check
+					CHECK (debit_open_item_id <> credit_open_item_id),
+				CONSTRAINT pymes_application_temporal_order_check CHECK (
+					reversed_at IS NULL OR reversed_at >= applied_at
+				)
             )
         $sql$, applications_table, open_items_table, open_items_table);
+
+		EXECUTE format($sql$
+			CREATE TABLE IF NOT EXISTS %s (
+				command_id uuid PRIMARY KEY,
+				source_version integer NOT NULL CHECK (source_version > 0),
+				snapshot_digest char(64) NOT NULL
+					CHECK (snapshot_digest::text ~ '^[0-9a-fA-F]{64}$'),
+				semantic_hash char(64) NOT NULL
+					CHECK (semantic_hash::text ~ '^[0-9a-f]{64}$'),
+				application_id uuid NOT NULL UNIQUE REFERENCES %s(id) ON DELETE RESTRICT,
+				result jsonb NOT NULL,
+				created_at timestamptz NOT NULL DEFAULT now()
+			)
+		$sql$, application_claims_table, applications_table);
+
+		EXECUTE format($sql$
+			CREATE TABLE IF NOT EXISTS %s (
+				command_id uuid PRIMARY KEY,
+				source_version integer NOT NULL CHECK (source_version > 0),
+				snapshot_digest char(64) NOT NULL
+					CHECK (snapshot_digest::text ~ '^[0-9a-fA-F]{64}$'),
+				semantic_hash char(64) NOT NULL
+					CHECK (semantic_hash::text ~ '^[0-9a-f]{64}$'),
+				application_id uuid NOT NULL UNIQUE REFERENCES %s(id) ON DELETE RESTRICT,
+				result jsonb NOT NULL,
+				created_at timestamptz NOT NULL DEFAULT now()
+			)
+		$sql$, application_reversal_claims_table, applications_table);
         EXECUTE format(
             'ALTER TABLE %s ADD COLUMN IF NOT EXISTS reversal_reason_hash char(64)',
             applications_table
@@ -274,6 +320,7 @@ BEGIN
 
         EXECUTE format($sql$
             CREATE TABLE IF NOT EXISTS %s (
+				command_id text NOT NULL,
                 journal_source_type text NOT NULL,
                 journal_source_id uuid NOT NULL,
                 external_source_type text NOT NULL,
@@ -282,7 +329,8 @@ BEGIN
                 payload_hash char(64) NOT NULL,
                 journal_entry_id uuid NOT NULL REFERENCES %s(id) ON DELETE RESTRICT,
                 result jsonb NOT NULL,
-                created_at timestamptz NOT NULL DEFAULT now(),
+				created_at timestamptz NOT NULL DEFAULT now(),
+				CONSTRAINT pymes_posting_claim_command_unique UNIQUE (command_id),
                 PRIMARY KEY (journal_source_type, journal_source_id),
                 UNIQUE (external_source_type, external_source_id, source_version)
             )
@@ -356,10 +404,19 @@ BEGIN
         );
         EXECUTE format(
             'CREATE INDEX IF NOT EXISTS pymes_open_items_aging_idx
-             ON %s (kind, currency, created_at)
-             WHERE remaining_amount > 0',
+			 ON %s (kind, journal_entry_id, currency)',
             open_items_table
         );
+		EXECUTE format(
+			'CREATE INDEX IF NOT EXISTS pymes_applications_debit_history_idx
+			 ON %s (debit_open_item_id, applied_at, reversed_at)',
+			applications_table
+		);
+		EXECUTE format(
+			'CREATE INDEX IF NOT EXISTS pymes_applications_credit_history_idx
+			 ON %s (credit_open_item_id, applied_at, reversed_at)',
+			applications_table
+		);
 
         EXECUTE format($sql$
             INSERT INTO %s

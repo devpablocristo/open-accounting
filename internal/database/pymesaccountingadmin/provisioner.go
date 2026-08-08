@@ -78,6 +78,12 @@ func LoadTenantSchemaMigration(path string) ([]byte, error) {
 	if !strings.Contains(string(value), "pymes_reversal_claims") ||
 		!strings.Contains(string(value), "pymes_posting_claims") ||
 		!strings.Contains(string(value), "reversal_reason_hash") ||
+		!strings.Contains(string(value), "pymes_application_claims") ||
+		!strings.Contains(string(value), "pymes_application_reversal_claims") ||
+		!strings.Contains(string(value), "journal_entry_line_id") ||
+		!strings.Contains(string(value), "pymes_open_item_line_identity_fk") ||
+		!strings.Contains(string(value), "pymes_open_item_remaining_bounds_check") ||
+		!strings.Contains(string(value), "pymes_posting_claim_command_unique") ||
 		!strings.Contains(string(value), "pymes_journal_entries_tenant_date_created_idx") ||
 		!strings.Contains(string(value), "pymes_journal_lines_tenant_entry_idx") {
 		return nil, errors.New("headless tenant schema migration is incomplete")
@@ -397,6 +403,8 @@ func (p *Provisioner) grantRuntime(ctx context.Context, tx pgx.Tx, schemaName st
 	periods := pgx.Identifier{schemaName, "pymes_periods"}.Sanitize()
 	openItems := pgx.Identifier{schemaName, "pymes_open_items"}.Sanitize()
 	applications := pgx.Identifier{schemaName, "pymes_open_item_applications"}.Sanitize()
+	applicationClaims := pgx.Identifier{schemaName, "pymes_application_claims"}.Sanitize()
+	applicationReversalClaims := pgx.Identifier{schemaName, "pymes_application_reversal_claims"}.Sanitize()
 	postingClaims := pgx.Identifier{schemaName, "pymes_posting_claims"}.Sanitize()
 	postingIdempotency := pgx.Identifier{schemaName, "pymes_posting_idempotency"}.Sanitize()
 	journalSequences := pgx.Identifier{schemaName, "pymes_journal_sequences"}.Sanitize()
@@ -406,12 +414,14 @@ func (p *Provisioner) grantRuntime(ctx context.Context, tx pgx.Tx, schemaName st
 		"REVOKE CREATE ON SCHEMA " + schema + " FROM " + role,
 		"REVOKE ALL PRIVILEGES ON " + accounts + ", " + entries + ", " + lines +
 			", " + periods + ", " + openItems + ", " + applications + ", " +
+			applicationClaims + ", " + applicationReversalClaims + ", " +
 			postingClaims + ", " + postingIdempotency + ", " + journalSequences +
 			", " + reversalClaims + " FROM " + role,
 		"GRANT USAGE ON SCHEMA " + schema + " TO " + role,
 		"GRANT SELECT ON " + accounts + " TO " + role,
 		"GRANT SELECT, INSERT ON " + entries + ", " + lines + " TO " + role,
 		"GRANT SELECT, INSERT, UPDATE ON " + periods + ", " + openItems + ", " + applications + " TO " + role,
+		"GRANT SELECT, INSERT ON " + applicationClaims + ", " + applicationReversalClaims + " TO " + role,
 		"GRANT SELECT, INSERT ON " + postingClaims + ", " + postingIdempotency + ", " + reversalClaims + " TO " + role,
 		"GRANT SELECT, INSERT, UPDATE ON " + journalSequences + " TO " + role,
 	}
@@ -500,7 +510,7 @@ func (p *Provisioner) recordProvisionAudit(
 			 resource_id, actor_ref, workload_ref, request_id, correlation_id,
 			 token_id, outcome, created_at)
 		VALUES ($1,$2,'organization.provisioned',$3,'tenant',$4,$5,$6,$7,$8,$9,'succeeded',$10)
-		ON CONFLICT (organization_id, action, command_id) DO NOTHING`,
+		ON CONFLICT DO NOTHING`,
 		auditID,
 		command.OrganizationID,
 		commandID,

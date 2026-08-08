@@ -15,14 +15,16 @@ import (
 )
 
 type reversalLine struct {
-	accountID    string
-	description  string
-	debit        decimal.Decimal
-	credit       decimal.Decimal
-	currency     string
-	exchangeRate decimal.Decimal
-	baseDebit    decimal.Decimal
-	baseCredit   decimal.Decimal
+	originalLineID string
+	reversalLineID string
+	accountID      string
+	description    string
+	debit          decimal.Decimal
+	credit         decimal.Decimal
+	currency       string
+	exchangeRate   decimal.Decimal
+	baseDebit      decimal.Decimal
+	baseCredit     decimal.Decimal
 }
 
 // ReverseAtomic creates an immutable compensating journal entry. It never
@@ -85,19 +87,6 @@ func (s *BoundaryStore) ReverseAtomic(
 			return core.PostingResult{}, err
 		}
 		result.Status = "duplicate"
-		if err := s.saveCompletedAudit(
-			ctx,
-			tx,
-			command.OrganizationID,
-			command.CommandID,
-			command.Audit,
-			core.AuditActionReversalCompleted,
-			"journal_entry",
-			result.JournalEntryID,
-			"replayed",
-		); err != nil {
-			return core.PostingResult{}, err
-		}
 		if err := tx.Commit(ctx); err != nil {
 			return core.PostingResult{}, err
 		}
@@ -127,19 +116,6 @@ func (s *BoundaryStore) ReverseAtomic(
 			return core.PostingResult{}, err
 		}
 		result.Status = "duplicate"
-		if err := s.saveCompletedAudit(
-			ctx,
-			tx,
-			command.OrganizationID,
-			command.CommandID,
-			command.Audit,
-			core.AuditActionReversalCompleted,
-			"journal_entry",
-			result.JournalEntryID,
-			"replayed",
-		); err != nil {
-			return core.PostingResult{}, err
-		}
 		if err := tx.Commit(ctx); err != nil {
 			return core.PostingResult{}, err
 		}
@@ -158,20 +134,27 @@ func (s *BoundaryStore) ReverseAtomic(
 
 	entries := qualifiedTable(tenant.SchemaName, "journal_entries")
 	var originalStatus string
+	var originalEntryDate time.Time
 	if err := tx.QueryRow(ctx, fmt.Sprintf(`
-		SELECT status
+		SELECT status, entry_date
 		FROM %s
 		WHERE id=$1 AND tenant_id=$2`, entries), command.OriginalJournalEntryID, tenant.TenantID).
-		Scan(&originalStatus); err != nil {
+		Scan(&originalStatus, &originalEntryDate); err != nil {
 		return core.PostingResult{}, err
 	}
-	if originalStatus != "POSTED" {
+	if originalStatus != "POSTED" ||
+		dateOnly(command.EffectiveAt).Before(dateOnly(originalEntryDate)) {
 		return core.PostingResult{}, errors.New("VALIDATION_ERROR")
+	}
+	if err := rejectActiveApplicationsForJournal(
+		ctx, tx, tenant, command.OriginalJournalEntryID, command.EffectiveAt,
+	); err != nil {
+		return core.PostingResult{}, err
 	}
 
 	linesTable := qualifiedTable(tenant.SchemaName, "journal_entry_lines")
 	rows, err := tx.Query(ctx, fmt.Sprintf(`
-		SELECT account_id::text, COALESCE(description,''), debit_amount,
+		SELECT id::text, account_id::text, COALESCE(description,''), debit_amount,
 		       credit_amount, currency, exchange_rate, base_debit, base_credit
 		FROM %s
 		WHERE journal_entry_id=$1 AND tenant_id=$2
@@ -183,7 +166,7 @@ func (s *BoundaryStore) ReverseAtomic(
 	for rows.Next() {
 		var line reversalLine
 		if err := rows.Scan(
-			&line.accountID, &line.description, &line.debit, &line.credit,
+			&line.originalLineID, &line.accountID, &line.description, &line.debit, &line.credit,
 			&line.currency, &line.exchangeRate, &line.baseDebit, &line.baseCredit,
 		); err != nil {
 			rows.Close()
@@ -218,7 +201,9 @@ func (s *BoundaryStore) ReverseAtomic(
 		command.OriginalJournalEntryID, core.ReversalJournalSourceType, now, tenant.ActorID); err != nil {
 		return core.PostingResult{}, fmt.Errorf("insert reversal journal entry: %w", err)
 	}
-	for _, line := range lines {
+	for index := range lines {
+		line := &lines[index]
+		line.reversalLineID = uuid.NewString()
 		if _, err := tx.Exec(ctx, fmt.Sprintf(`
 			INSERT INTO %s
 				(id, tenant_id, journal_entry_id, account_id, description,
@@ -226,7 +211,7 @@ func (s *BoundaryStore) ReverseAtomic(
 				 base_debit, base_credit)
 			VALUES ($1,$2,$3,$4,'Pymes v3 reversal',$5,$6,$7,$8,$9,$10)`,
 			linesTable),
-			uuid.NewString(), tenant.TenantID, reversalID, line.accountID,
+			line.reversalLineID, tenant.TenantID, reversalID, line.accountID,
 			line.credit, line.debit, line.currency, line.exchangeRate,
 			line.baseCredit, line.baseDebit); err != nil {
 			return core.PostingResult{}, fmt.Errorf("insert reversal journal line: %w", err)
@@ -235,7 +220,7 @@ func (s *BoundaryStore) ReverseAtomic(
 
 	openItemIDs, err := reverseOpenItemsInTx(
 		ctx, tx, tenant, command.CommandID, command.OriginalJournalEntryID,
-		reversalID, command.EffectiveAt,
+		reversalID, command.EffectiveAt, lines,
 	)
 	if err != nil {
 		return core.PostingResult{}, err
@@ -296,11 +281,13 @@ func reverseOpenItemsInTx(
 	originalJournalEntryID string,
 	reversalJournalEntryID string,
 	effectiveAt time.Time,
+	lines []reversalLine,
 ) ([]string, error) {
 	openItems := qualifiedTable(tenant.SchemaName, "pymes_open_items")
 	applications := qualifiedTable(tenant.SchemaName, "pymes_open_item_applications")
 	rows, err := tx.Query(ctx, fmt.Sprintf(`
-		SELECT id::text, COALESCE(party_ref,''), kind, remaining_amount,
+		SELECT id::text, COALESCE(party_ref,''), account_id::text,
+		       journal_entry_line_id::text, kind, remaining_amount,
 		       currency, COALESCE(source_document_id,'')
 		FROM %s
 		WHERE journal_entry_id=$1 AND remaining_amount > 0
@@ -310,18 +297,21 @@ func reverseOpenItemsInTx(
 		return nil, err
 	}
 	type remainder struct {
-		id       string
-		party    string
-		kind     string
-		currency string
-		source   string
-		amount   decimal.Decimal
+		id        string
+		party     string
+		accountID string
+		lineID    string
+		kind      string
+		currency  string
+		source    string
+		amount    decimal.Decimal
 	}
 	var remainders []remainder
 	for rows.Next() {
 		var value remainder
 		if err := rows.Scan(
-			&value.id, &value.party, &value.kind, &value.amount,
+			&value.id, &value.party, &value.accountID, &value.lineID,
+			&value.kind, &value.amount,
 			&value.currency, &value.source,
 		); err != nil {
 			rows.Close()
@@ -336,7 +326,15 @@ func reverseOpenItemsInTx(
 	rows.Close()
 
 	created := make([]string, 0, len(remainders))
+	reversalLineByOriginal := make(map[string]string, len(lines))
+	for _, line := range lines {
+		reversalLineByOriginal[line.originalLineID] = line.reversalLineID
+	}
 	for _, remainder := range remainders {
+		reversalLineID := reversalLineByOriginal[remainder.lineID]
+		if reversalLineID == "" {
+			return nil, errors.New("VALIDATION_ERROR")
+		}
 		reversalItemID := uuid.NewSHA1(
 			uuid.NameSpaceURL,
 			[]byte("pymes-v3:reversal-open-item:"+reversalJournalEntryID+":"+remainder.id),
@@ -347,12 +345,14 @@ func reverseOpenItemsInTx(
 		}
 		if _, err := tx.Exec(ctx, fmt.Sprintf(`
 			INSERT INTO %s
-				(id,party_ref,kind,original_amount,remaining_amount,currency,
-				 journal_entry_id,source_document_id,created_at)
-			VALUES ($1,$2,$3,$4,0,$5,$6,$7,$8)`, openItems),
-			reversalItemID, nullableString(remainder.party), opposite,
-			remainder.amount, remainder.currency, reversalJournalEntryID,
-			nullableString(remainder.source), effectiveAt.UTC()); err != nil {
+				(id,party_ref,account_id,journal_entry_line_id,kind,
+				 original_amount,remaining_amount,currency,journal_entry_id,
+				 source_document_id,created_at)
+			VALUES ($1,$2,$3,$4,$5,$6,0,$7,$8,$9,$10)`, openItems),
+			reversalItemID, nullableString(remainder.party), remainder.accountID,
+			reversalLineID, opposite, remainder.amount, remainder.currency,
+			reversalJournalEntryID, nullableString(remainder.source),
+			effectiveAt.UTC()); err != nil {
 			return nil, err
 		}
 		if _, err := tx.Exec(ctx,
@@ -384,6 +384,70 @@ func reverseOpenItemsInTx(
 		created = append(created, reversalItemID)
 	}
 	return created, nil
+}
+
+func rejectActiveApplicationsForJournal(
+	ctx context.Context,
+	tx pgx.Tx,
+	tenant Tenant,
+	journalEntryID string,
+	effectiveAt time.Time,
+) error {
+	openItems := qualifiedTable(tenant.SchemaName, "pymes_open_items")
+	applications := qualifiedTable(tenant.SchemaName, "pymes_open_item_applications")
+	rows, err := tx.Query(ctx, fmt.Sprintf(`
+		SELECT id
+		FROM %s
+		WHERE journal_entry_id=$1
+		ORDER BY CASE kind WHEN 'debit' THEN 0 ELSE 1 END, id
+		FOR UPDATE`, openItems), journalEntryID)
+	if err != nil {
+		return err
+	}
+	for rows.Next() {
+		var ignored uuid.UUID
+		if err := rows.Scan(&ignored); err != nil {
+			rows.Close()
+			return err
+		}
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return err
+	}
+	rows.Close()
+	var active bool
+	if err := tx.QueryRow(ctx, fmt.Sprintf(`
+		SELECT EXISTS (
+			SELECT 1
+			FROM %s AS application
+			JOIN %s AS debit ON debit.id=application.debit_open_item_id
+			JOIN %s AS credit ON credit.id=application.credit_open_item_id
+			WHERE application.reversal_command_id IS NULL
+			  AND (debit.journal_entry_id=$1 OR credit.journal_entry_id=$1)
+		)`, applications, openItems, openItems), journalEntryID).Scan(&active); err != nil {
+		return err
+	}
+	if active {
+		return core.ErrOpenItemApplicationActive
+	}
+	var latestApplicationReversal *time.Time
+	if err := tx.QueryRow(ctx, fmt.Sprintf(`
+		SELECT max(application.reversed_at)
+		FROM %s AS application
+		JOIN %s AS debit ON debit.id=application.debit_open_item_id
+		JOIN %s AS credit ON credit.id=application.credit_open_item_id
+		WHERE application.reversed_at IS NOT NULL
+		  AND (debit.journal_entry_id=$1 OR credit.journal_entry_id=$1)`,
+		applications, openItems, openItems), journalEntryID).
+		Scan(&latestApplicationReversal); err != nil {
+		return err
+	}
+	if latestApplicationReversal != nil &&
+		effectiveAt.Before(latestApplicationReversal.UTC()) {
+		return errors.New("VALIDATION_ERROR")
+	}
+	return nil
 }
 
 func validDigest(value string) bool {

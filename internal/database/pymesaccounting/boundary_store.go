@@ -35,6 +35,7 @@ var (
 	_ core.AtomicPostingRepository  = (*BoundaryStore)(nil)
 	_ core.AtomicReversalRepository = (*BoundaryStore)(nil)
 	_ core.AuditRecorder            = (*BoundaryStore)(nil)
+	_ core.AuditReader              = (*BoundaryStore)(nil)
 )
 
 var (
@@ -74,14 +75,14 @@ func (s *BoundaryStore) Ping(ctx context.Context) error {
 		SELECT EXISTS (
 			SELECT 1
 			FROM public.pymes_headless_schema_migrations
-			WHERE version = '005_headless_reversal_integrity_reporting'
+			WHERE version = '006_headless_open_item_semantics'
 		)`).
 		Scan(&ready); err != nil {
 		return err
 	}
 	if !ready {
 		return errors.New(
-			"headless accounting schema is missing 005_headless_reversal_integrity_reporting",
+			"headless accounting schema is missing 006_headless_open_item_semantics",
 		)
 	}
 	return nil
@@ -215,19 +216,6 @@ func executeBoundaryCommand[T any](
 		if err := json.Unmarshal(encoded, &result); err != nil {
 			return zero, false, err
 		}
-		if err := store.saveCompletedAudit(
-			ctx,
-			tx,
-			metadata.OrganizationID,
-			metadata.CommandID,
-			metadata.Audit,
-			auditAction,
-			auditResourceType,
-			auditResourceID(result),
-			"replayed",
-		); err != nil {
-			return zero, false, err
-		}
 		if err := tx.Commit(ctx); err != nil {
 			return zero, false, err
 		}
@@ -249,22 +237,20 @@ func executeBoundaryCommand[T any](
 	); err != nil {
 		return zero, false, err
 	}
-	outcome := "succeeded"
-	if mutationReplayed {
-		outcome = "replayed"
-	}
-	if err := store.saveCompletedAudit(
-		ctx,
-		tx,
-		metadata.OrganizationID,
-		metadata.CommandID,
-		metadata.Audit,
-		auditAction,
-		auditResourceType,
-		auditResourceID(result),
-		outcome,
-	); err != nil {
-		return zero, false, err
+	if !mutationReplayed {
+		if err := store.saveCompletedAudit(
+			ctx,
+			tx,
+			metadata.OrganizationID,
+			metadata.CommandID,
+			metadata.Audit,
+			auditAction,
+			auditResourceType,
+			auditResourceID(result),
+			"succeeded",
+		); err != nil {
+			return zero, false, err
+		}
 	}
 	if err := tx.Commit(ctx); err != nil {
 		return zero, false, err
@@ -282,9 +268,39 @@ func (s *BoundaryStore) RecordAudit(ctx context.Context, record core.AuditRecord
 	return saveAudit(ctx, s.pool, record)
 }
 
+func (s *BoundaryStore) LoadAudit(
+	ctx context.Context,
+	organizationID string,
+	action string,
+	commandID string,
+) (core.AuditRecord, bool, error) {
+	if s == nil || s.pool == nil {
+		return core.AuditRecord{}, false, errors.New("accounting boundary store not configured")
+	}
+	var record core.AuditRecord
+	err := s.pool.QueryRow(ctx, `
+		SELECT id::text, organization_id, action, command_id, resource_type,
+		       resource_id, actor_ref, COALESCE(workload_ref,''),
+		       COALESCE(request_id,''), COALESCE(correlation_id,''),
+		       COALESCE(token_id,''), outcome, created_at
+		FROM public.pymes_accounting_audit_events
+		WHERE organization_id=$1 AND action=$2 AND command_id=$3`,
+		organizationID, action, commandID,
+	).Scan(
+		&record.ID, &record.OrganizationID, &record.Action, &record.CommandID,
+		&record.ResourceType, &record.ResourceID, &record.ActorRef,
+		&record.WorkloadRef, &record.RequestID, &record.CorrelationID,
+		&record.TokenID, &record.Outcome, &record.CreatedAt,
+	)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return core.AuditRecord{}, false, nil
+	}
+	return record, err == nil, err
+}
+
 func saveAudit(
 	ctx context.Context,
-	store commandExecutor,
+	store commandStore,
 	record core.AuditRecord,
 ) error {
 	if _, err := uuid.Parse(record.ID); err != nil {
@@ -306,23 +322,54 @@ func saveAudit(
 	if record.CreatedAt.IsZero() {
 		return errors.New("invalid accounting audit record")
 	}
-	_, err := store.Exec(ctx, `
+	tag, err := store.Exec(ctx, `
 		INSERT INTO public.pymes_accounting_audit_events
 			(id, organization_id, action, command_id, resource_type,
 			 resource_id, actor_ref, workload_ref, request_id, correlation_id,
 			 token_id, outcome, created_at)
 		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)
-		ON CONFLICT (organization_id, action, command_id) DO NOTHING`,
+		ON CONFLICT DO NOTHING`,
 		record.ID, record.OrganizationID, record.Action, record.CommandID,
 		record.ResourceType, record.ResourceID, record.ActorRef,
 		record.WorkloadRef, record.RequestID, record.CorrelationID,
 		record.TokenID, record.Outcome, record.CreatedAt.UTC())
-	return err
+	if err != nil || tag.RowsAffected() == 1 {
+		return err
+	}
+	var existing core.AuditRecord
+	err = store.QueryRow(ctx, `
+		SELECT resource_type, resource_id, actor_ref,
+		       COALESCE(workload_ref,''), COALESCE(request_id,''),
+		       COALESCE(correlation_id,''), COALESCE(token_id,''), outcome
+		FROM public.pymes_accounting_audit_events
+		WHERE organization_id=$1 AND action=$2 AND command_id=$3
+		  AND ($2 NOT LIKE '%.replayed' OR (request_id=$4 AND token_id=$5))`,
+		record.OrganizationID, record.Action, record.CommandID,
+		record.RequestID, record.TokenID,
+	).Scan(
+		&existing.ResourceType, &existing.ResourceID, &existing.ActorRef,
+		&existing.WorkloadRef, &existing.RequestID, &existing.CorrelationID,
+		&existing.TokenID, &existing.Outcome,
+	)
+	if err != nil {
+		return err
+	}
+	if existing.ResourceType != record.ResourceType ||
+		existing.ResourceID != record.ResourceID ||
+		existing.ActorRef != record.ActorRef ||
+		existing.WorkloadRef != record.WorkloadRef ||
+		existing.RequestID != record.RequestID ||
+		existing.CorrelationID != record.CorrelationID ||
+		existing.TokenID != record.TokenID ||
+		existing.Outcome != record.Outcome {
+		return core.ErrIdempotencyKeyReused
+	}
+	return nil
 }
 
 func (s *BoundaryStore) saveCompletedAudit(
 	ctx context.Context,
-	store commandExecutor,
+	store commandStore,
 	organizationID string,
 	commandID string,
 	metadata core.AuditMetadata,
@@ -551,19 +598,103 @@ func (s *BoundaryStore) ApplyOpenItemsAtomic(
 		"application",
 		func(result OpenItemApplication) string { return result.ID },
 		func(tx pgx.Tx) (OpenItemApplication, bool, error) {
-			return applyOpenItemsInTx(
-				ctx,
-				tx,
-				tenant,
-				command.CommandID,
-				command.DebitOpenItemID,
-				command.CreditOpenItemID,
-				amount,
-				command.Currency,
-				command.AppliedAt,
-			)
+			return applyOpenItemsClaimedInTx(ctx, tx, tenant, command, amount)
 		},
 	)
+}
+
+func applyOpenItemsClaimedInTx(
+	ctx context.Context,
+	tx pgx.Tx,
+	tenant Tenant,
+	command core.ApplicationCommand,
+	amount decimal.Decimal,
+) (OpenItemApplication, bool, error) {
+	semanticHash, err := applicationSemanticHash(command, amount)
+	if err != nil {
+		return OpenItemApplication{}, false, err
+	}
+	if _, err := tx.Exec(ctx,
+		`SELECT pg_advisory_xact_lock(hashtextextended($1, 0))`,
+		"pymes-v3:open-item-application-command:"+tenant.TenantID+":"+command.CommandID,
+	); err != nil {
+		return OpenItemApplication{}, false, err
+	}
+	claims := qualifiedTable(tenant.SchemaName, "pymes_application_claims")
+	var storedVersion int
+	var storedDigest, storedHash string
+	var encoded []byte
+	err = tx.QueryRow(ctx, fmt.Sprintf(`
+		SELECT source_version, snapshot_digest, semantic_hash, result
+		FROM %s WHERE command_id=$1`, claims), command.CommandID).
+		Scan(&storedVersion, &storedDigest, &storedHash, &encoded)
+	if err == nil {
+		if storedVersion != command.SourceVersion ||
+			storedDigest != command.SnapshotDigest || storedHash != semanticHash {
+			return OpenItemApplication{}, false, core.ErrIdempotencyKeyReused
+		}
+		var result OpenItemApplication
+		if err := json.Unmarshal(encoded, &result); err != nil {
+			return OpenItemApplication{}, false, err
+		}
+		return result, true, nil
+	}
+	if !errors.Is(err, pgx.ErrNoRows) {
+		return OpenItemApplication{}, false, err
+	}
+	result, legacyReplay, err := applyOpenItemsInTx(
+		ctx, tx, tenant, command.CommandID, command.DebitOpenItemID,
+		command.CreditOpenItemID, amount, command.Currency, command.AppliedAt,
+	)
+	if err != nil {
+		return OpenItemApplication{}, false, err
+	}
+	if legacyReplay {
+		return OpenItemApplication{}, false, core.ErrIdempotencyKeyReused
+	}
+	encoded, err = json.Marshal(result)
+	if err != nil {
+		return OpenItemApplication{}, false, err
+	}
+	if _, err := tx.Exec(ctx, fmt.Sprintf(`
+		INSERT INTO %s
+			(command_id, source_version, snapshot_digest, semantic_hash,
+			 application_id, result)
+		VALUES ($1,$2,$3,$4,$5,$6)`, claims),
+		command.CommandID, command.SourceVersion, command.SnapshotDigest,
+		semanticHash, result.ID, encoded); err != nil {
+		return OpenItemApplication{}, false, err
+	}
+	return result, false, nil
+}
+
+func applicationSemanticHash(
+	command core.ApplicationCommand,
+	amount decimal.Decimal,
+) (string, error) {
+	payload := struct {
+		CommandID        string `json:"command_id"`
+		OrganizationID   string `json:"organization_id"`
+		SourceVersion    int    `json:"source_version"`
+		SnapshotDigest   string `json:"snapshot_digest"`
+		DebitOpenItemID  string `json:"debit_open_item_id"`
+		CreditOpenItemID string `json:"credit_open_item_id"`
+		Amount           string `json:"amount"`
+		Currency         string `json:"currency"`
+		AppliedAt        string `json:"applied_at"`
+	}{
+		CommandID: command.CommandID, OrganizationID: command.OrganizationID,
+		SourceVersion: command.SourceVersion, SnapshotDigest: command.SnapshotDigest,
+		DebitOpenItemID:  command.DebitOpenItemID,
+		CreditOpenItemID: command.CreditOpenItemID, Amount: amount.String(),
+		Currency:  command.Currency,
+		AppliedAt: postgresTimestamp(command.AppliedAt).Format(time.RFC3339Nano),
+	}
+	encoded, err := json.Marshal(payload)
+	if err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("%x", sha256.Sum256(encoded)), nil
 }
 
 func applyOpenItemsInTx(
@@ -579,7 +710,13 @@ func applyOpenItemsInTx(
 	if _, err := uuid.Parse(commandID); err != nil {
 		return OpenItemApplication{}, false, ErrInvalidPeriod
 	}
-	if amount.LessThanOrEqual(decimal.Zero) || strings.TrimSpace(currency) == "" ||
+	if _, err := uuid.Parse(debitID); err != nil {
+		return OpenItemApplication{}, false, ErrInvalidPeriod
+	}
+	if _, err := uuid.Parse(creditID); err != nil {
+		return OpenItemApplication{}, false, ErrInvalidPeriod
+	}
+	if !core.ValidApplicationAmount(amount) || strings.TrimSpace(currency) == "" ||
 		appliedAt.IsZero() || debitID == creditID {
 		return OpenItemApplication{}, false, ErrInvalidPeriod
 	}
@@ -603,39 +740,66 @@ func applyOpenItemsInTx(
 			!existing.AppliedAt.Equal(appliedAt.UTC()) {
 			return OpenItemApplication{}, false, ErrIdempotencyKeyReused
 		}
+		if err := loadApplicationRemainingAmounts(ctx, tx, openItemsForTenant(tenant), &existing); err != nil {
+			return OpenItemApplication{}, false, err
+		}
 		return existing, true, nil
 	}
 	if !errors.Is(err, pgx.ErrNoRows) {
 		return OpenItemApplication{}, false, err
 	}
 
-	openItems := qualifiedTable(tenant.SchemaName, "pymes_open_items")
-	load := func(id string) (OpenItem, error) {
+	openItems := openItemsForTenant(tenant)
+	rows, err := tx.Query(ctx, fmt.Sprintf(`
+		SELECT id::text, COALESCE(party_ref,''), account_id::text,
+		       journal_entry_line_id::text, kind, original_amount, remaining_amount,
+		       currency, journal_entry_id::text, COALESCE(source_document_id,''), created_at
+		FROM %s
+		WHERE id=ANY($1::uuid[])
+		ORDER BY CASE kind WHEN 'debit' THEN 0 ELSE 1 END, id
+		FOR UPDATE`, openItems), []string{debitID, creditID})
+	if err != nil {
+		return OpenItemApplication{}, false, err
+	}
+	items := make(map[string]OpenItem, 2)
+	for rows.Next() {
 		var item OpenItem
-		err := tx.QueryRow(ctx, fmt.Sprintf(`
-			SELECT id::text, COALESCE(party_ref,''), kind, original_amount, remaining_amount,
-			       currency, journal_entry_id::text, COALESCE(source_document_id,''), created_at
-			FROM %s WHERE id = $1 FOR UPDATE`, openItems), id).
-			Scan(&item.ID, &item.PartyRef, &item.Kind, &item.OriginalAmount, &item.RemainingAmount,
-				&item.Currency, &item.JournalEntryID, &item.SourceDocumentID, &item.CreatedAt)
-		if errors.Is(err, pgx.ErrNoRows) {
-			return OpenItem{}, ErrOpenItemNotFound
+		if err := rows.Scan(
+			&item.ID, &item.PartyRef, &item.AccountID, &item.JournalEntryLineID,
+			&item.Kind, &item.OriginalAmount, &item.RemainingAmount,
+			&item.Currency, &item.JournalEntryID, &item.SourceDocumentID, &item.CreatedAt,
+		); err != nil {
+			rows.Close()
+			return OpenItemApplication{}, false, err
 		}
-		return item, err
+		items[item.ID] = item
 	}
-	debit, err := load(debitID)
-	if err != nil {
+	if err := rows.Err(); err != nil {
+		rows.Close()
 		return OpenItemApplication{}, false, err
 	}
-	credit, err := load(creditID)
-	if err != nil {
-		return OpenItemApplication{}, false, err
+	rows.Close()
+	debit, debitFound := items[debitID]
+	credit, creditFound := items[creditID]
+	if !debitFound || !creditFound {
+		return OpenItemApplication{}, false, ErrOpenItemNotFound
 	}
 	if debit.Kind != "debit" || credit.Kind != "credit" {
 		return OpenItemApplication{}, false, ErrOpenItemNotFound
 	}
 	if debit.Currency != currency || credit.Currency != currency {
 		return OpenItemApplication{}, false, ErrOpenItemCurrency
+	}
+	if strings.TrimSpace(debit.PartyRef) == "" || debit.PartyRef != credit.PartyRef {
+		return OpenItemApplication{}, false, core.ErrOpenItemParty
+	}
+	if debit.AccountID == "" || debit.AccountID != credit.AccountID {
+		return OpenItemApplication{}, false, core.ErrOpenItemAccount
+	}
+	if err := validateApplicationTimeline(
+		ctx, tx, tenant, debit.ID, credit.ID, appliedAt,
+	); err != nil {
+		return OpenItemApplication{}, false, err
 	}
 	if debit.RemainingAmount.LessThan(amount) || credit.RemainingAmount.LessThan(amount) {
 		return OpenItemApplication{}, false, ErrOpenItemAmountExceeded
@@ -718,17 +882,98 @@ func (s *BoundaryStore) ReverseOpenItemApplicationAtomic(
 		"application",
 		func(result OpenItemApplication) string { return result.ID },
 		func(tx pgx.Tx) (OpenItemApplication, bool, error) {
-			return reverseOpenItemApplicationInTx(
-				ctx,
-				tx,
-				tenant,
-				command.CommandID,
-				command.ApplicationID,
-				command.ReversedAt,
-				command.Reason,
-			)
+			return reverseOpenItemApplicationClaimedInTx(ctx, tx, tenant, command)
 		},
 	)
+}
+
+func reverseOpenItemApplicationClaimedInTx(
+	ctx context.Context,
+	tx pgx.Tx,
+	tenant Tenant,
+	command core.ApplicationReversalCommand,
+) (OpenItemApplication, bool, error) {
+	semanticHash, err := applicationReversalSemanticHash(command)
+	if err != nil {
+		return OpenItemApplication{}, false, err
+	}
+	if _, err := tx.Exec(ctx,
+		`SELECT pg_advisory_xact_lock(hashtextextended($1, 0))`,
+		"pymes-v3:open-item-application-reversal-command:"+tenant.TenantID+":"+command.CommandID,
+	); err != nil {
+		return OpenItemApplication{}, false, err
+	}
+	claims := qualifiedTable(tenant.SchemaName, "pymes_application_reversal_claims")
+	var storedVersion int
+	var storedDigest, storedHash string
+	var encoded []byte
+	err = tx.QueryRow(ctx, fmt.Sprintf(`
+		SELECT source_version, snapshot_digest, semantic_hash, result
+		FROM %s WHERE command_id=$1`, claims), command.CommandID).
+		Scan(&storedVersion, &storedDigest, &storedHash, &encoded)
+	if err == nil {
+		if storedVersion != command.SourceVersion ||
+			storedDigest != command.SnapshotDigest || storedHash != semanticHash {
+			return OpenItemApplication{}, false, core.ErrIdempotencyKeyReused
+		}
+		var result OpenItemApplication
+		if err := json.Unmarshal(encoded, &result); err != nil {
+			return OpenItemApplication{}, false, err
+		}
+		return result, true, nil
+	}
+	if !errors.Is(err, pgx.ErrNoRows) {
+		return OpenItemApplication{}, false, err
+	}
+	result, legacyReplay, err := reverseOpenItemApplicationInTx(
+		ctx, tx, tenant, command.CommandID, command.ApplicationID,
+		command.ReversedAt, command.Reason,
+	)
+	if err != nil {
+		return OpenItemApplication{}, false, err
+	}
+	if legacyReplay {
+		return OpenItemApplication{}, false, core.ErrIdempotencyKeyReused
+	}
+	encoded, err = json.Marshal(result)
+	if err != nil {
+		return OpenItemApplication{}, false, err
+	}
+	if _, err := tx.Exec(ctx, fmt.Sprintf(`
+		INSERT INTO %s
+			(command_id, source_version, snapshot_digest, semantic_hash,
+			 application_id, result)
+		VALUES ($1,$2,$3,$4,$5,$6)`, claims),
+		command.CommandID, command.SourceVersion, command.SnapshotDigest,
+		semanticHash, result.ID, encoded); err != nil {
+		return OpenItemApplication{}, false, err
+	}
+	return result, false, nil
+}
+
+func applicationReversalSemanticHash(
+	command core.ApplicationReversalCommand,
+) (string, error) {
+	payload := struct {
+		CommandID      string `json:"command_id"`
+		OrganizationID string `json:"organization_id"`
+		SourceVersion  int    `json:"source_version"`
+		SnapshotDigest string `json:"snapshot_digest"`
+		ApplicationID  string `json:"application_id"`
+		ReversedAt     string `json:"reversed_at"`
+		ReasonHash     string `json:"reason_hash"`
+	}{
+		CommandID: command.CommandID, OrganizationID: command.OrganizationID,
+		SourceVersion: command.SourceVersion, SnapshotDigest: command.SnapshotDigest,
+		ApplicationID: command.ApplicationID,
+		ReversedAt:    postgresTimestamp(command.ReversedAt).Format(time.RFC3339Nano),
+		ReasonHash:    applicationReversalReasonHash(command.Reason),
+	}
+	encoded, err := json.Marshal(payload)
+	if err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("%x", sha256.Sum256(encoded)), nil
 }
 
 func reverseOpenItemApplicationInTx(
@@ -766,12 +1011,18 @@ func reverseOpenItemApplicationInTx(
 	if err != nil {
 		return OpenItemApplication{}, false, err
 	}
+	if reversedAt.Before(result.AppliedAt) {
+		return OpenItemApplication{}, false, ErrInvalidPeriod
+	}
 	reasonHash := applicationReversalReasonHash(reason)
 	if priorCommand != nil {
 		if *priorCommand != commandID || result.ReversedAt == nil ||
 			!result.ReversedAt.Equal(reversedAt) || priorReasonHash == nil ||
 			*priorReasonHash != reasonHash {
 			return OpenItemApplication{}, false, ErrIdempotencyKeyReused
+		}
+		if err := loadApplicationRemainingAmounts(ctx, tx, openItems, &result); err != nil {
+			return OpenItemApplication{}, false, err
 		}
 		return result, true, nil
 	}
@@ -804,13 +1055,92 @@ func applicationReversalReasonHash(reason string) string {
 	return fmt.Sprintf("%x", sha256.Sum256([]byte(reason)))
 }
 
-func (s *BoundaryStore) Aging(ctx context.Context, tenant Tenant, kind string, asOf time.Time) (map[string]any, error) {
-	rows, err := s.pool.Query(ctx, fmt.Sprintf(`
-		SELECT id::text, COALESCE(party_ref,''), kind, original_amount, remaining_amount,
-		       currency, journal_entry_id::text, COALESCE(source_document_id,''), created_at
+func openItemsForTenant(tenant Tenant) string {
+	return qualifiedTable(tenant.SchemaName, "pymes_open_items")
+}
+
+func loadApplicationRemainingAmounts(
+	ctx context.Context,
+	querier commandQuerier,
+	openItems string,
+	result *OpenItemApplication,
+) error {
+	return querier.QueryRow(ctx, fmt.Sprintf(`
+		SELECT
+			(SELECT remaining_amount FROM %s WHERE id=$1),
+			(SELECT remaining_amount FROM %s WHERE id=$2)`,
+		openItems, openItems), result.DebitOpenItemID, result.CreditOpenItemID).
+		Scan(&result.DebitRemainingAmount, &result.CreditRemainingAmount)
+}
+
+func validateApplicationTimeline(
+	ctx context.Context,
+	tx pgx.Tx,
+	tenant Tenant,
+	debitID string,
+	creditID string,
+	appliedAt time.Time,
+) error {
+	openItems := qualifiedTable(tenant.SchemaName, "pymes_open_items")
+	entries := qualifiedTable(tenant.SchemaName, "journal_entries")
+	applications := qualifiedTable(tenant.SchemaName, "pymes_open_item_applications")
+	var latestEntryDate time.Time
+	if err := tx.QueryRow(ctx, fmt.Sprintf(`
+		SELECT max(entry.entry_date)
+		FROM %s AS item
+		JOIN %s AS entry ON entry.id=item.journal_entry_id
+		WHERE item.id=ANY($1::uuid[])`, openItems, entries),
+		[]string{debitID, creditID}).Scan(&latestEntryDate); err != nil {
+		return err
+	}
+	if dateOnly(appliedAt).Before(dateOnly(latestEntryDate)) {
+		return ErrInvalidPeriod
+	}
+	var latestReversal *time.Time
+	if err := tx.QueryRow(ctx, fmt.Sprintf(`
+		SELECT max(reversed_at)
 		FROM %s
-		WHERE kind = $1 AND remaining_amount > 0 AND created_at::date <= $2::date
-		ORDER BY party_ref, created_at`, qualifiedTable(tenant.SchemaName, "pymes_open_items")), kind, asOf)
+		WHERE reversed_at IS NOT NULL
+		  AND (
+			debit_open_item_id=ANY($1::uuid[])
+			OR credit_open_item_id=ANY($1::uuid[])
+		  )`, applications), []string{debitID, creditID}).Scan(&latestReversal); err != nil {
+		return err
+	}
+	if latestReversal != nil && appliedAt.Before(latestReversal.UTC()) {
+		return ErrInvalidPeriod
+	}
+	return nil
+}
+
+func (s *BoundaryStore) Aging(ctx context.Context, tenant Tenant, kind string, asOf time.Time) (map[string]any, error) {
+	asOfDate := dateOnly(asOf)
+	cutoff := asOfDate.AddDate(0, 0, 1)
+	rows, err := s.pool.Query(ctx, fmt.Sprintf(`
+		SELECT item.id::text, COALESCE(item.party_ref,''), item.account_id::text,
+		       item.journal_entry_line_id::text, item.kind, item.original_amount,
+		       item.original_amount - COALESCE(settlement.applied_amount, 0),
+		       item.currency, item.journal_entry_id::text,
+		       COALESCE(item.source_document_id,''), item.created_at
+		FROM %s AS item
+		JOIN %s AS entry ON entry.id=item.journal_entry_id
+		LEFT JOIN LATERAL (
+			SELECT SUM(application.amount) AS applied_amount
+			FROM %s AS application
+			WHERE (application.debit_open_item_id=item.id
+			       OR application.credit_open_item_id=item.id)
+			  AND application.applied_at < $3
+			  AND (application.reversed_at IS NULL OR application.reversed_at >= $3)
+		) AS settlement ON true
+		WHERE item.kind=$1
+		  AND entry.tenant_id=$4
+		  AND entry.entry_date <= $2::date
+		  AND item.original_amount - COALESCE(settlement.applied_amount, 0) > 0
+		ORDER BY item.party_ref, entry.entry_date, item.id`,
+		qualifiedTable(tenant.SchemaName, "pymes_open_items"),
+		qualifiedTable(tenant.SchemaName, "journal_entries"),
+		qualifiedTable(tenant.SchemaName, "pymes_open_item_applications")),
+		kind, asOfDate, cutoff, tenant.TenantID)
 	if err != nil {
 		return nil, err
 	}
@@ -819,7 +1149,8 @@ func (s *BoundaryStore) Aging(ctx context.Context, tenant Tenant, kind string, a
 	totals := map[string]decimal.Decimal{}
 	for rows.Next() {
 		var item OpenItem
-		if err := rows.Scan(&item.ID, &item.PartyRef, &item.Kind, &item.OriginalAmount, &item.RemainingAmount,
+		if err := rows.Scan(&item.ID, &item.PartyRef, &item.AccountID,
+			&item.JournalEntryLineID, &item.Kind, &item.OriginalAmount, &item.RemainingAmount,
 			&item.Currency, &item.JournalEntryID, &item.SourceDocumentID, &item.CreatedAt); err != nil {
 			return nil, err
 		}

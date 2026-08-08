@@ -3,6 +3,7 @@
 package pymesaccounting_test
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -262,8 +263,11 @@ func TestConcurrentHTTPRetriesReturnOneCanonicalEvent(t *testing.T) {
 		event  struct {
 			EventID        string `json:"event_id"`
 			JournalEntryID string `json:"journal_entry_id"`
+			Status         string `json:"status"`
+			OccurredAt     string `json:"occurred_at"`
 		}
-		err error
+		body []byte
+		err  error
 	}
 	const workers = 12
 	responses := make(chan response, workers)
@@ -293,7 +297,11 @@ func TestConcurrentHTTPRetriesReturnOneCanonicalEvent(t *testing.T) {
 			}
 			defer httpResponse.Body.Close()
 			value := response{status: httpResponse.StatusCode}
-			if err := json.NewDecoder(httpResponse.Body).Decode(&value.event); err != nil && !errors.Is(err, io.EOF) {
+			value.body, err = io.ReadAll(httpResponse.Body)
+			if err == nil {
+				err = json.Unmarshal(value.body, &value.event)
+			}
+			if err != nil && !errors.Is(err, io.EOF) {
 				value.err = err
 			}
 			responses <- value
@@ -304,7 +312,8 @@ func TestConcurrentHTTPRetriesReturnOneCanonicalEvent(t *testing.T) {
 	close(responses)
 
 	created, replayed := 0, 0
-	var eventID, journalEntryID string
+	var eventID, journalEntryID, occurredAt string
+	var canonicalBody []byte
 	for value := range responses {
 		if value.err != nil {
 			t.Fatal(value.err)
@@ -318,14 +327,47 @@ func TestConcurrentHTTPRetriesReturnOneCanonicalEvent(t *testing.T) {
 			t.Fatalf("unexpected HTTP status %d", value.status)
 		}
 		if eventID == "" {
-			eventID, journalEntryID = value.event.EventID, value.event.JournalEntryID
+			eventID, journalEntryID, occurredAt = value.event.EventID,
+				value.event.JournalEntryID, value.event.OccurredAt
+			canonicalBody = append([]byte(nil), value.body...)
 		}
-		if value.event.EventID != eventID || value.event.JournalEntryID != journalEntryID {
+		if value.event.EventID != eventID || value.event.JournalEntryID != journalEntryID ||
+			value.event.Status != "posted" || value.event.OccurredAt != occurredAt ||
+			!bytes.Equal(value.body, canonicalBody) {
 			t.Fatalf("non-canonical response=%+v want event=%s journal=%s", value, eventID, journalEntryID)
 		}
 	}
 	if created != 1 || replayed != workers-1 || eventID == "" || journalEntryID == "" {
 		t.Fatalf("created=%d replayed=%d event=%q journal=%q", created, replayed, eventID, journalEntryID)
+	}
+	var receiptStatus, receiptEventID, receiptJournalID, receiptOccurredAt string
+	if err := fixture.pool.QueryRow(fixture.ctx, `
+		SELECT result->>'status', result->>'event_id', result->>'journal_entry_id',
+		       result->>'occurred_at'
+		FROM public.pymes_accounting_commands
+		WHERE organization_id=$1 AND operation='posting' AND idempotency_key=$2`,
+		fixture.orgID, "http-concurrent-idempotency-key",
+	).Scan(&receiptStatus, &receiptEventID, &receiptJournalID, &receiptOccurredAt); err != nil {
+		t.Fatal(err)
+	}
+	if receiptStatus != "posted" || receiptEventID != eventID ||
+		receiptJournalID != journalEntryID || receiptOccurredAt != occurredAt {
+		t.Fatalf(
+			"receipt status=%q event=%q journal=%q occurred=%q",
+			receiptStatus, receiptEventID, receiptJournalID, receiptOccurredAt,
+		)
+	}
+	entries := integrationTable(fixture.tenant.SchemaName, "journal_entries")
+	var journalCount int
+	if err := fixture.pool.QueryRow(
+		fixture.ctx,
+		"SELECT count(*) FROM "+entries+" WHERE id=$1",
+		journalEntryID,
+	).Scan(&journalCount); err != nil {
+		t.Fatal(err)
+	}
+	if journalCount != 1 {
+		t.Fatalf("journal count=%d want=1", journalCount)
 	}
 	var actorRef, workloadRef, requestID, correlationID, tokenID, resourceID string
 	if err := fixture.pool.QueryRow(fixture.ctx, `

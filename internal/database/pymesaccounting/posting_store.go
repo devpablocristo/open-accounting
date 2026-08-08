@@ -69,23 +69,14 @@ func (s *BoundaryStore) PostAtomic(ctx context.Context, tenant Tenant, command c
 		return core.PostingResult{}, err
 	} else if found {
 		result.Status = "duplicate"
-		if err := s.saveCompletedAudit(
-			ctx,
-			tx,
-			command.OrganizationID,
-			command.CommandID,
-			command.Audit,
-			core.AuditActionPostingCompleted,
-			"journal_entry",
-			result.JournalEntryID,
-			"replayed",
-		); err != nil {
-			return core.PostingResult{}, err
-		}
 		if err := tx.Commit(ctx); err != nil {
 			return core.PostingResult{}, err
 		}
 		return result, nil
+	}
+	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended($1, 0))`,
+		"pymes-v3:posting-command:"+tenant.TenantID+":"+command.CommandID); err != nil {
+		return core.PostingResult{}, err
 	}
 
 	// Serialize only retries for this source. Different sources remain
@@ -98,27 +89,15 @@ func (s *BoundaryStore) PostAtomic(ctx context.Context, tenant Tenant, command c
 	if result, found, err := loadPostingClaim(ctx, tx, tenant, command, sourceID, payloadHash); err != nil {
 		return core.PostingResult{}, err
 	} else if found {
-		result.Status = "duplicate"
 		if err := insertPostingIdempotency(ctx, tx, tenant, idempotencyKey, idempotencyHash, result); err != nil {
-			return core.PostingResult{}, err
-		}
-		if err := s.saveCompletedAudit(
-			ctx,
-			tx,
-			command.OrganizationID,
-			command.CommandID,
-			command.Audit,
-			core.AuditActionPostingCompleted,
-			"journal_entry",
-			result.JournalEntryID,
-			"replayed",
-		); err != nil {
 			return core.PostingResult{}, err
 		}
 		if err := tx.Commit(ctx); err != nil {
 			return core.PostingResult{}, err
 		}
-		return result, nil
+		replayed := result
+		replayed.Status = "duplicate"
+		return replayed, nil
 	}
 
 	// Upgrade compatibility: the first headless prototype did not include
@@ -130,23 +109,12 @@ func (s *BoundaryStore) PostAtomic(ctx context.Context, tenant Tenant, command c
 		if err := insertPostingIdempotency(ctx, tx, tenant, idempotencyKey, idempotencyHash, result); err != nil {
 			return core.PostingResult{}, err
 		}
-		if err := s.saveCompletedAudit(
-			ctx,
-			tx,
-			command.OrganizationID,
-			command.CommandID,
-			command.Audit,
-			core.AuditActionPostingCompleted,
-			"journal_entry",
-			result.JournalEntryID,
-			"replayed",
-		); err != nil {
-			return core.PostingResult{}, err
-		}
 		if err := tx.Commit(ctx); err != nil {
 			return core.PostingResult{}, err
 		}
-		return result, nil
+		replayed := result
+		replayed.Status = "duplicate"
+		return replayed, nil
 	}
 
 	// Replays are resolved above even after a period has closed. New postings
@@ -215,11 +183,12 @@ func (s *BoundaryStore) PostAtomic(ctx context.Context, tenant Tenant, command c
 		openItemID := core.PostingOpenItemID(entryID, line.index)
 		if _, err := tx.Exec(ctx, fmt.Sprintf(`
 			INSERT INTO %s
-				(id, party_ref, kind, original_amount, remaining_amount, currency,
-				 journal_entry_id, source_document_id, created_at)
-			VALUES ($1,$2,$3,$4,$4,$5,$6,$7,$8)`, openItems),
-			openItemID, nullableString(line.partyRef), kind, amount, line.currency,
-			entryID, command.SourceID, now); err != nil {
+				(id, party_ref, account_id, journal_entry_line_id, kind,
+				 original_amount, remaining_amount, currency, journal_entry_id,
+				 source_document_id, created_at)
+			VALUES ($1,$2,$3,$4,$5,$6,$6,$7,$8,$9,$10)`, openItems),
+			openItemID, nullableString(line.partyRef), line.accountID, line.id,
+			kind, amount, line.currency, entryID, command.SourceID, now); err != nil {
 			return core.PostingResult{}, fmt.Errorf("insert open item: %w", err)
 		}
 		result.OpenItemIDs = append(result.OpenItemIDs, openItemID)
@@ -320,7 +289,9 @@ func insertPostingIdempotency(
 	key, payloadHash string,
 	result core.PostingResult,
 ) error {
-	encoded, err := json.Marshal(result)
+	canonical := result
+	canonical.Status = "posted"
+	encoded, err := json.Marshal(canonical)
 	if err != nil {
 		return err
 	}
@@ -339,25 +310,56 @@ func loadPostingClaim(
 	sourceID, payloadHash string,
 ) (core.PostingResult, bool, error) {
 	claims := qualifiedTable(tenant.SchemaName, "pymes_posting_claims")
-	var storedHash string
-	var encoded []byte
-	err := tx.QueryRow(ctx, fmt.Sprintf(`
-		SELECT payload_hash, result
-		FROM %s
-		WHERE journal_source_type=$1 AND journal_source_id=$2`, claims),
-		core.PostingJournalSourceType, sourceID).
-		Scan(&storedHash, &encoded)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return core.PostingResult{}, false, nil
+	type claim struct {
+		commandID  *string
+		sourceType string
+		sourceID   string
+		hash       string
+		result     []byte
 	}
+	load := func(predicate string, argument any) (claim, bool, error) {
+		var value claim
+		err := tx.QueryRow(ctx, fmt.Sprintf(`
+		SELECT command_id::text, journal_source_type, journal_source_id::text,
+		       payload_hash, result
+		FROM %s
+		WHERE %s`, claims, predicate), argument).
+			Scan(&value.commandID, &value.sourceType, &value.sourceID, &value.hash, &value.result)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return claim{}, false, nil
+		}
+		return value, err == nil, err
+	}
+	byCommand, commandFound, err := load("command_id=$1", command.CommandID)
 	if err != nil {
 		return core.PostingResult{}, false, err
 	}
-	if storedHash != payloadHash {
+	bySource, sourceFound, err := load(
+		"journal_source_type='PYMES_V3' AND journal_source_id=$1",
+		sourceID,
+	)
+	if err != nil {
+		return core.PostingResult{}, false, err
+	}
+	if !commandFound && !sourceFound {
+		return core.PostingResult{}, false, nil
+	}
+	if commandFound && sourceFound &&
+		(byCommand.sourceType != bySource.sourceType ||
+			byCommand.sourceID != bySource.sourceID || byCommand.hash != bySource.hash) {
+		return core.PostingResult{}, false, core.ErrIdempotencyKeyReused
+	}
+	stored := bySource
+	if commandFound {
+		stored = byCommand
+	}
+	if stored.commandID == nil || *stored.commandID != command.CommandID ||
+		stored.sourceType != core.PostingJournalSourceType ||
+		stored.sourceID != sourceID || stored.hash != payloadHash {
 		return core.PostingResult{}, false, core.ErrIdempotencyKeyReused
 	}
 	var result core.PostingResult
-	if err := json.Unmarshal(encoded, &result); err != nil {
+	if err := json.Unmarshal(stored.result, &result); err != nil {
 		return core.PostingResult{}, false, err
 	}
 	return result, true, nil
@@ -391,7 +393,7 @@ func adoptLegacyPosting(
 	}
 	result := core.PostingResult{
 		JournalEntryID: entryID,
-		Status:         "duplicate",
+		Status:         "posted",
 		OpenItemIDs:    postingOpenItemIDs(entryID, command.Lines),
 	}
 	if err := insertPostingClaim(ctx, tx, tenant, command, sourceID, payloadHash, result); err != nil {
@@ -415,12 +417,13 @@ func insertPostingClaim(
 	claims := qualifiedTable(tenant.SchemaName, "pymes_posting_claims")
 	_, err = tx.Exec(ctx, fmt.Sprintf(`
 		INSERT INTO %s
-			(journal_source_type, journal_source_id, external_source_type,
+			(command_id, journal_source_type, journal_source_id, external_source_type,
 			 external_source_id, source_version, payload_hash,
 			 journal_entry_id, result)
-		VALUES ($1,$2,$3,$4,$5,$6,$7,$8)`, claims),
-		core.PostingJournalSourceType, sourceID, command.SourceType, command.SourceID,
-		command.SourceVersion, payloadHash, result.JournalEntryID, encoded)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)`, claims),
+		command.CommandID, core.PostingJournalSourceType, sourceID,
+		command.SourceType, command.SourceID, command.SourceVersion, payloadHash,
+		result.JournalEntryID, encoded)
 	return err
 }
 

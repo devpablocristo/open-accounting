@@ -338,7 +338,7 @@ func TestAccountingEventCarriesVerifiedUniversalMetadata(t *testing.T) {
 	}
 }
 
-func TestHTTPReplayRepairsCompletedAuditAfterReceiptCrashWindow(t *testing.T) {
+func TestHTTPReplayNeverRewritesCompletedAuditAfterReceiptCrashWindow(t *testing.T) {
 	const (
 		organizationID = "org_a"
 		correlationID  = "correlation-audit-recovery"
@@ -386,11 +386,11 @@ func TestHTTPReplayRepairsCompletedAuditAfterReceiptCrashWindow(t *testing.T) {
 			path:      "/internal/v1/organizations/org_a/open-item-applications",
 			key:       "audit-recovery-application",
 			operation: "open_item_application",
-			commandID: "command-audit-application",
-			body: `{"command_id":"command-audit-application","organization_id":"org_a",` +
+			commandID: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+			body: `{"command_id":"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa","organization_id":"org_a",` +
 				`"idempotency_key":"audit-recovery-application","correlation_id":"` + correlationID + `",` +
 				`"source_version":1,"snapshot_digest":"` + digest + `",` +
-				`"debit_open_item_id":"debit-open-item","credit_open_item_id":"credit-open-item",` +
+				`"debit_open_item_id":"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb","credit_open_item_id":"cccccccc-cccc-4ccc-8ccc-cccccccccccc",` +
 				`"amount":{"amount":"10","currency":"ARS"},"applied_at":"2026-08-01T12:00:00Z"}`,
 			mutations: func(state *boundary) int { return state.applications },
 		},
@@ -399,11 +399,11 @@ func TestHTTPReplayRepairsCompletedAuditAfterReceiptCrashWindow(t *testing.T) {
 			path:      "/internal/v1/organizations/org_a/open-item-application-reversals",
 			key:       "audit-recovery-application-reversal",
 			operation: "open_item_application_reversal",
-			commandID: "command-audit-application-reversal",
-			body: `{"command_id":"command-audit-application-reversal","organization_id":"org_a",` +
+			commandID: "dddddddd-dddd-4ddd-8ddd-dddddddddddd",
+			body: `{"command_id":"dddddddd-dddd-4ddd-8ddd-dddddddddddd","organization_id":"org_a",` +
 				`"idempotency_key":"audit-recovery-application-reversal","correlation_id":"` + correlationID + `",` +
 				`"source_version":1,"snapshot_digest":"` + digest + `",` +
-				`"application_id":"application-1","reversed_at":"2026-08-01T12:01:00Z",` +
+				`"application_id":"eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee","reversed_at":"2026-08-01T12:01:00Z",` +
 				`"reason":"audit application reversal"}`,
 			mutations: func(state *boundary) int { return state.applicationReversals },
 		},
@@ -458,7 +458,6 @@ func TestHTTPReplayRepairsCompletedAuditAfterReceiptCrashWindow(t *testing.T) {
 			}
 			wantCalls := []string{
 				test.operation + ".completed",
-				test.operation + ".completed",
 				test.operation + ".replayed",
 			}
 			if len(state.auditCalls) != len(wantCalls) {
@@ -469,17 +468,12 @@ func TestHTTPReplayRepairsCompletedAuditAfterReceiptCrashWindow(t *testing.T) {
 					t.Fatalf("audit calls=%v want=%v", state.auditCalls, wantCalls)
 				}
 			}
-			if len(state.audits) != 2 ||
-				state.audits[0].Action != test.operation+".completed" ||
-				state.audits[0].ActorRef != "actor-original" ||
-				state.audits[0].WorkloadRef != "worker:original" ||
-				state.audits[0].RequestID != "request-original" ||
-				state.audits[0].TokenID != "token-original" ||
-				state.audits[1].Action != test.operation+".replayed" ||
-				state.audits[1].ActorRef != "actor-retry" ||
-				state.audits[1].WorkloadRef != "worker:retry" ||
-				state.audits[1].RequestID != "request-retry" ||
-				state.audits[1].TokenID != "token-retry" {
+			if len(state.audits) != 1 ||
+				state.audits[0].Action != test.operation+".replayed" ||
+				state.audits[0].ActorRef != "actor-retry" ||
+				state.audits[0].WorkloadRef != "worker:retry" ||
+				state.audits[0].RequestID != "request-retry" ||
+				state.audits[0].TokenID != "token-retry" {
 				t.Fatalf("audits=%+v", state.audits)
 			}
 			receipt := organizationID + ":" + test.operation + ":" + test.key
@@ -652,10 +646,10 @@ func TestOpenItemApplicationSameCommandWithNewKeyReturnsHTTP200(t *testing.T) {
 		authorizer{correlationID: correlationID},
 	)
 	body := func(key, appliedAt string) string {
-		return `{"command_id":"same-application-command","organization_id":"org_a",` +
+		return `{"command_id":"ffffffff-ffff-4fff-8fff-ffffffffffff","organization_id":"org_a",` +
 			`"idempotency_key":"` + key + `","correlation_id":"` + correlationID + `",` +
 			`"source_version":1,"snapshot_digest":"` + digest + `",` +
-			`"debit_open_item_id":"debit-open-item","credit_open_item_id":"credit-open-item",` +
+			`"debit_open_item_id":"11111111-1111-4111-8111-111111111111","credit_open_item_id":"22222222-2222-4222-8222-222222222222",` +
 			`"amount":{"amount":"10","currency":"ARS"},"applied_at":"` + appliedAt + `"}`
 	}
 	firstKey := "command-replay-first-key"
